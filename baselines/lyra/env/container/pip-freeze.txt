@@ -1,0 +1,246 @@
+# pip freeze of the container image (lyra.sif) behind the paper numbers: Python 3.11.11, torch 2.6.0+cu124.
+# Built from Dockerfile.base + build_wheels.sh + Dockerfile in this directory (MoGe since pinned). For reference only.
+accelerate==1.10.0
+aniso8601==10.0.1
+annotated-doc==0.0.4
+annotated-types==0.7.0
+antlr4-python3-runtime==4.9.3
+anyio==4.14.2
+apex @ file:///tmp/wheels/apex-0.1-cp311-cp311-linux_x86_64.whl#sha256=ecd98034371b27e9f536355de7c33fcd4c2e584111eba1cf2877e7f99cebc566
+archspec @ file:///home/conda/feedstock_root/build_artifacts/archspec_1737352602016/work
+asttokens @ file:///home/conda/feedstock_root/build_artifacts/asttokens_1733250440834/work
+astunparse==1.6.3
+attrs @ file:///home/conda/feedstock_root/build_artifacts/attrs_1737819173731/work
+av==18.0.0
+beautifulsoup4 @ file:///home/conda/feedstock_root/build_artifacts/beautifulsoup4_1733230845337/work
+better-profanity==0.7.0
+blinker==1.9.0
+boltons @ file:///home/conda/feedstock_root/build_artifacts/boltons_1733827268945/work
+boto3==1.35.99
+botocore==1.35.99
+Brotli @ file:///home/conda/feedstock_root/build_artifacts/brotli-split_1725267488082/work
+causal_conv1d @ file:///tmp/wheels/causal_conv1d-1.4.0-cp311-cp311-linux_x86_64.whl#sha256=c8125d54402aa2a98c49656ffb932a9e45feeaef93c907d02bd33930ba155175
+certifi @ file:///home/conda/feedstock_root/build_artifacts/certifi_1734380492396/work/certifi
+cffi @ file:///home/conda/feedstock_root/build_artifacts/cffi_1725560564262/work
+chardet @ file:///home/conda/feedstock_root/build_artifacts/chardet_1724954797915/work
+charset-normalizer @ file:///home/conda/feedstock_root/build_artifacts/charset-normalizer_1735929714516/work
+click==8.4.2
+cmake==3.31.4
+colorama @ file:///home/conda/feedstock_root/build_artifacts/colorama_1733218098505/work
+conda @ file:///home/conda/feedstock_root/build_artifacts/conda_1737546925511/work
+conda-build @ file:///home/conda/feedstock_root/build_artifacts/conda-build_1737106456198/work
+conda-libmamba-solver @ file:///home/conda/feedstock_root/build_artifacts/conda-libmamba-solver_1737800978214/work/src
+conda-package-handling @ file:///home/conda/feedstock_root/build_artifacts/conda-package-handling_1736345463896/work
+conda_index @ file:///home/conda/feedstock_root/build_artifacts/conda-index_1718383105992/work
+conda_package_streaming @ file:///home/conda/feedstock_root/build_artifacts/conda-package-streaming_1729004031731/work
+contourpy==1.3.3
+coverage==7.15.2
+cycler==0.12.1
+decorator @ file:///home/conda/feedstock_root/build_artifacts/decorator_1733236420667/work
+decord==0.6.0
+deepspeed==0.17.5
+diffusers==0.32.2
+distro @ file:///home/conda/feedstock_root/build_artifacts/distro_1734729835256/work
+dnspython==2.7.0
+donfig==0.8.1.post1
+einops==0.8.1
+exceptiongroup @ file:///home/conda/feedstock_root/build_artifacts/exceptiongroup_1733208806608/work
+executing @ file:///home/conda/feedstock_root/build_artifacts/executing_1733569351617/work
+expecttest==0.3.0
+fastapi==0.139.1
+filelock @ file:///home/conda/feedstock_root/build_artifacts/filelock_1737517818712/work
+flash_attn @ https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.post1/flash_attn-2.7.4.post1+cu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl#sha256=58853b28a5a926cae14402bfd8d4d93a45ebf8f9e79533f37ab09d0d77a99c05
+Flask==3.1.3
+Flask-RESTful==0.3.10
+fonttools==4.63.0
+frozendict @ file:///home/conda/feedstock_root/build_artifacts/frozendict_1728841334936/work
+fsspec==2024.12.0
+fused_ssim @ file:///tmp/wheels/fused_ssim-0.0.0-cp311-cp311-linux_x86_64.whl#sha256=aeef5b08c90087e7b3eb59f58913738ab5505bccddc8f08f6608ebf8bc2705e4
+gitdb==4.0.12
+GitPython==3.1.52
+glcontext==3.0.0
+google-crc32c==1.8.0
+gradio==6.20.0
+gradio_client==2.5.0
+groovy==0.1.2
+gsplat @ file:///tmp/wheels/gsplat-1.5.3-cp311-cp311-linux_x86_64.whl#sha256=d38f5378034bd18275836d9323d20f1c69c7e4f9df522f50d0f9fd33bebb5986
+h11==0.16.0
+h2 @ file:///home/conda/feedstock_root/build_artifacts/h2_1733298745555/work
+hf-gradio==0.4.1
+hf-xet==1.5.1
+hjson==3.1.0
+hpack @ file:///home/conda/feedstock_root/build_artifacts/hpack_1733299205993/work
+httpcore==1.0.9
+httpx==0.28.1
+huggingface-hub==0.29.2
+hydra-core==1.3.2
+hyperframe @ file:///home/conda/feedstock_root/build_artifacts/hyperframe_1733298771451/work
+hypothesis==6.124.7
+idna @ file:///home/conda/feedstock_root/build_artifacts/idna_1733211830134/work
+imageio==2.37.0
+imageio-ffmpeg==0.6.0
+importlib_metadata==9.0.0
+importlib_resources @ file:///home/conda/feedstock_root/build_artifacts/importlib_resources_1736252299705/work
+iniconfig==2.3.0
+iopath==0.1.10
+ipdb==0.13.13
+ipython @ file:///home/conda/feedstock_root/build_artifacts/ipython_1734788142186/work
+itsdangerous==2.2.0
+jedi @ file:///home/conda/feedstock_root/build_artifacts/jedi_1733300866624/work
+Jinja2 @ file:///home/conda/feedstock_root/build_artifacts/jinja2_1734823942230/work
+jmespath==1.1.0
+joblib==1.5.3
+jsonpatch @ file:///home/conda/feedstock_root/build_artifacts/jsonpatch_1733814567314/work
+jsonpointer @ file:///home/conda/feedstock_root/build_artifacts/jsonpointer_1725302941992/work
+jsonschema @ file:///home/conda/feedstock_root/build_artifacts/jsonschema_1733472696581/work
+jsonschema-specifications @ file:///tmp/tmpk0f344m9/src
+kiui==0.2.17
+kiwisolver==1.5.0
+lazy-loader==0.5
+libarchive-c @ file:///home/conda/feedstock_root/build_artifacts/python-libarchive-c_1725302626023/work
+libmambapy @ file:///home/conda/feedstock_root/build_artifacts/mamba-split_1735806506118/work/libmambapy
+lief @ file:///home/conda/feedstock_root/build_artifacts/lief_1726040283347/work/api/python
+lintrunner==0.12.7
+loguru==0.7.2
+lru-dict==1.3.0
+mamba-ssm @ file:///tmp/wheels/mamba_ssm-2.2.4-cp311-cp311-linux_x86_64.whl#sha256=8a0be01153fa30727a9e69024fbe061eb92c7ba4416d2049c5fc3107ed91d852
+markdown-it-py==4.2.0
+MarkupSafe @ file:///home/conda/feedstock_root/build_artifacts/markupsafe_1733219680183/work
+matplotlib==3.11.0
+matplotlib-inline @ file:///home/conda/feedstock_root/build_artifacts/matplotlib-inline_1733416936468/work
+mdurl==0.1.2
+mediapy==1.2.2
+megatron-core==0.10.0
+menuinst @ file:///home/conda/feedstock_root/build_artifacts/menuinst_1731146975675/work
+moderngl==5.12.0
+moge @ git+https://github.com/microsoft/MoGe.git@07444410f1e33f402353b99d6ccd26bd31e469e8
+more-itertools @ file:///home/conda/feedstock_root/build_artifacts/more-itertools_1736883817510/work
+mpi4py==4.1.0
+mpmath==1.3.0
+msgpack==1.2.1
+networkx==3.4.2
+ninja==1.11.1.3
+nltk==3.9.1
+numcodecs==0.16.5
+numpy==1.26.4
+nvidia-cublas-cu12==12.4.5.8
+nvidia-cuda-cupti-cu12==12.4.127
+nvidia-cuda-nvrtc-cu12==12.4.127
+nvidia-cuda-runtime-cu12==12.4.127
+nvidia-cudnn-cu12==9.1.0.70
+nvidia-cufft-cu12==11.2.1.3
+nvidia-curand-cu12==10.3.5.147
+nvidia-cusolver-cu12==11.6.1.9
+nvidia-cusparse-cu12==12.3.1.170
+nvidia-cusparselt-cu12==0.6.2
+nvidia-ml-py==12.535.133
+nvidia-modelopt==0.42.0
+nvidia-nccl-cu12==2.21.5
+nvidia-nvjitlink-cu12==12.4.127
+nvidia-nvtx-cu12==12.4.127
+objprint==0.3.0
+omegaconf==2.3.0
+opencv-python-headless==4.10.0.84
+OpenEXR==3.2.3
+optree==0.14.0
+orjson==3.11.9
+packaging @ file:///home/conda/feedstock_root/build_artifacts/packaging_1733203243479/work
+pandas==2.2.3
+parso @ file:///home/conda/feedstock_root/build_artifacts/parso_1733271261340/work
+peft==0.14.0
+pexpect @ file:///home/conda/feedstock_root/build_artifacts/pexpect_1733301927746/work
+pickleshare @ file:///home/conda/feedstock_root/build_artifacts/pickleshare_1733327343728/work
+pillow==11.1.0
+pipeline @ git+https://github.com/EasternJournalist/pipeline.git@866f059d2a05cde05e4a52211ec5051fd5f276d6
+pkginfo @ file:///home/conda/feedstock_root/build_artifacts/pkginfo_1733734533957/work
+pkgutil_resolve_name @ file:///home/conda/feedstock_root/build_artifacts/pkgutil-resolve-name_1733344503739/work
+platformdirs @ file:///home/conda/feedstock_root/build_artifacts/platformdirs_1733232627818/work
+pluggy @ file:///home/conda/feedstock_root/build_artifacts/pluggy_1733222765875/work
+plyfile==1.1.2
+portalocker==3.2.0
+prompt_toolkit @ file:///home/conda/feedstock_root/build_artifacts/prompt-toolkit_1737453357274/work
+protobuf==4.25.3
+psutil @ file:///home/conda/feedstock_root/build_artifacts/psutil_1735327328223/work
+ptyprocess @ file:///home/conda/feedstock_root/build_artifacts/ptyprocess_1733302279685/work/dist/ptyprocess-0.7.0-py2.py3-none-any.whl#sha256=92c32ff62b5fd8cf325bec5ab90d7be3d2a8ca8c8a3813ff487a8d2002630d1f
+PuLP==3.3.2
+pure_eval @ file:///home/conda/feedstock_root/build_artifacts/pure_eval_1733569405015/work
+py-cpuinfo==9.0.0
+pycosat @ file:///home/conda/feedstock_root/build_artifacts/pycosat_1732588400443/work
+pycparser @ file:///home/conda/feedstock_root/build_artifacts/bld/rattler-build_pycparser_1733195786/work
+pydantic==2.13.4
+pydantic_core==2.46.4
+pydub==0.25.1
+Pygments @ file:///home/conda/feedstock_root/build_artifacts/pygments_1736243443484/work
+pynvml==12.0.0
+pyparsing==3.3.2
+PySocks @ file:///home/conda/feedstock_root/build_artifacts/pysocks_1733217236728/work
+pytest==9.1.1
+pytest-cov==7.1.0
+pytest-mock==3.15.1
+pytest-random-order==1.2.0
+python-dateutil==2.9.0.post0
+python-etcd==0.4.5
+python-multipart==0.0.32
+pytz @ file:///home/conda/feedstock_root/build_artifacts/pytz_1733215667876/work
+PyYAML @ file:///home/conda/feedstock_root/build_artifacts/pyyaml_1737454647378/work
+referencing @ file:///home/conda/feedstock_root/build_artifacts/bld/rattler-build_referencing_1737836872/work
+regex==2026.7.10
+requests @ file:///home/conda/feedstock_root/build_artifacts/requests_1733217035951/work
+retinaface-py==0.0.2
+rich==15.0.0
+rpds-py @ file:///home/conda/feedstock_root/build_artifacts/rpds-py_1733366613949/work
+ruamel.yaml @ file:///home/conda/feedstock_root/build_artifacts/ruamel.yaml_1736248028599/work
+ruamel.yaml.clib @ file:///home/conda/feedstock_root/build_artifacts/ruamel.yaml.clib_1728724459810/work
+s3transfer==0.10.4
+safehttpx==0.1.7
+safetensors==0.5.3
+scikit-image==0.24.0
+scipy==1.17.1
+semantic-version==2.10.0
+sentencepiece==0.2.0
+sentry-sdk==2.65.0
+shellingham==1.5.4
+six==1.17.0
+smmap==5.0.3
+sortedcontainers==2.4.0
+soupsieve @ file:///home/conda/feedstock_root/build_artifacts/soupsieve_1693929250441/work
+stack_data @ file:///home/conda/feedstock_root/build_artifacts/stack_data_1733569443808/work
+starlette==1.3.1
+sympy==1.13.1
+tensorstore==0.1.45
+termcolor==2.5.0
+tifffile==2026.3.3
+tiktoken==0.13.0
+timm==1.0.19
+tokenizers==0.21.4
+tomlkit==0.14.0
+torch==2.6.0+cu124
+torchaudio==2.6.0+cu124
+torchelastic==0.2.2
+torchvision==0.21.0+cu124
+tqdm==4.66.5
+traitlets @ file:///home/conda/feedstock_root/build_artifacts/traitlets_1733367359838/work
+transformer_engine @ file:///tmp/wheels/transformer_engine-1.12.0-py3-none-any.whl#sha256=80aae9469b52eb2c914b9f8e63395055d0183485d9d39fb25a98c6e410221bf6
+transformer_engine_cu12 @ file:///tmp/wheels/transformer_engine_cu12-1.12.0-py3-none-manylinux_2_28_x86_64.whl#sha256=ebcf750658a1e9a7a41e6d55fa9d49210c3f0a0a08672e9d9dd1354252113d9a
+transformer_engine_torch @ file:///tmp/wheels/transformer_engine_torch-1.12.0-cp311-cp311-linux_x86_64.whl#sha256=4cc7f7a192a99228ba426eafe27616453bc55bae21ba3e3c93fafcee31496c27
+transformers==4.49.0
+trimesh==4.12.2
+triton==3.2.0
+truststore @ file:///home/conda/feedstock_root/build_artifacts/truststore_1729762363021/work
+typer==0.27.0
+types-dataclasses==0.6.6
+typing-inspection==0.4.2
+typing_extensions==4.16.0
+tzdata==2026.3
+urllib3 @ file:///home/conda/feedstock_root/build_artifacts/urllib3_1734859416348/work
+utils3d @ git+https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183
+uvicorn==0.51.0
+varname==1.0.0
+wandb==0.28.0
+warp-lang==1.7.2
+wcwidth @ file:///home/conda/feedstock_root/build_artifacts/wcwidth_1733231326287/work
+Werkzeug==3.1.8
+wrapt==2.2.2
+zarr==3.1.5
+zipp @ file:///home/conda/feedstock_root/build_artifacts/zipp_1732827521216/work
+zstandard==0.23.0

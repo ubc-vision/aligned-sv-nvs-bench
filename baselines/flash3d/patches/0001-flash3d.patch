@@ -1,0 +1,2310 @@
+diff --git a/configs/config.yaml b/configs/config.yaml
+index 514971e..aa97ac6 100644
+--- a/configs/config.yaml
++++ b/configs/config.yaml
+@@ -24,6 +24,56 @@ train:
+     update_after_step: 100
+     beta: 0.9999
+ 
++test:
++  pose_feature_matching: true
++  optimize_pose: true
++  pose_align_steps: 100
++  tto_lr: 0.005
++  weight_decay: 0.0001
++  rot_opt_lr: 0.0001  # legacy; superseded by tto_lr
++  trans_opt_lr: 0.0001  # legacy; superseded by tto_lr
++  save_matches: true 
++  match_dir: "matches"
++  pnp_render_debug: false  # Save pnp_pre_*.png / pnp_post_*.png to <match_dir>/pnp_renders/
++  matcher_type: "lightglue"  # Options: "sift", "loftr", "lightglue"
++  
++  # SIFT parameters
++  sift:
++    nfeatures: 1000
++    contrast_threshold: 0.04
++    edge_threshold: 10
++    sigma: 1.6
++    ratio_threshold: 0.75
++
++  # LoFTR parameters
++  loftr:
++    pretrained: "indoor"  # Options: "indoor", "outdoor"
++    confidence_threshold: 0.8
++
++  lightglue:
++    # Default LightGlue parameters
++    n_layers: 9                     # number of layers
++    num_heads: 4                    # number of attention heads
++    flash: True                     # enable FlashAttention if available
++    mp: False                       # enable mixed precision
++    depth_confidence: 0.95          # early stopping, disable with -1
++    width_confidence: 0.99          # point pruning, disable with -1
++    filter_threshold: 0.1           # match threshold
++    feature: 'superpoint'                 # 'disk' or 'superpoint'
++    max_keypoints: 2048
++
++  # PnP parameters
++  pnp_ransac_threshold: 2
++  pnp_ransac_iterations: 100000
++  pnp_min_inliers: 6
++  pnp_ransac_confidence: 0.999999999
++
++  start_idx: 0
++  num: -1
++
++  use_mask_for_pnp: True
++  is_pose_opt_masked: True
++
+ optimiser:
+   learning_rate: 1e-4
+   num_epochs: 20
+@@ -38,4 +88,4 @@ run:
+   log_frequency: 250
+   save_frequency: 5000
+   val_frequency: 5000
+-  num_keep_ckpts: 5
++  num_keep_ckpts: 5
+\ No newline at end of file
+diff --git a/configs/dataset/unified.yaml b/configs/dataset/unified.yaml
+new file mode 100644
+index 0000000..907d1c4
+--- /dev/null
++++ b/configs/dataset/unified.yaml
+@@ -0,0 +1,23 @@
++name: unified
++
++data_path: ???  # one canonical scene directory, set on the command line (gen_jobs.sh)
++
++# Structure detection
++structure_type: auto  # 'auto', 'colmap', 'transforms', 'images_only'
++image_subdir: images  # subdirectory containing images
++mask_subdir: masks    # subdirectory containing masks (if available)
++mask_suffix: _mask    # filename suffix before extension (e.g., 000004_mask.png)
++pose_file: transforms.json  # name of pose file for NeRF-style datasets
++colmap_subdir: sparse/0  # COLMAP reconstruction directory
++
++# Image processing
++height: 256
++width: 384
++pad_border_aug: 0
++znear: 0.1
++zfar: 1000.0
++
++# Additional settings (disabled for unified dataset)
++color_aug: false
++preload_depths: false
++scale_pose_by_depth: false
+diff --git a/configs/experiment/layered_unified.yaml b/configs/experiment/layered_unified.yaml
+new file mode 100644
+index 0000000..8f25562
+--- /dev/null
++++ b/configs/experiment/layered_unified.yaml
+@@ -0,0 +1,33 @@
++# @package _global_
++
++# Experiment configuration for Unified Dataset evaluation
++
++defaults:
++  - override /dataset: unified
++  - override /model: gaussian
++  - override /loss: reconstruction
++
++# Data loader
++data_loader:
++  batch_size: 1
++  num_workers: 1
++
++train:
++  use_gt_poses: true
++
++# Evaluation settings
++eval:
++  save_vis: false
++
++model:
++  renderer_w_pose: true
++
++# Test settings  
++test:
++  num: -1
++  start_idx: 0
++  pose_feature_matching: false
++  optimize_pose: false
++
++# Checkpoints
++checkpoints_dir: checkpoints/
+\ No newline at end of file
+diff --git a/datasets/colmap_utils.py b/datasets/colmap_utils.py
+index 7ced1a9..681eca7 100644
+--- a/datasets/colmap_utils.py
++++ b/datasets/colmap_utils.py
+@@ -499,4 +499,4 @@ def main():
+ 
+ 
+ if __name__ == "__main__":
+-    main()
++    main()
+\ No newline at end of file
+diff --git a/datasets/unified.py b/datasets/unified.py
+new file mode 100644
+index 0000000..f79495c
+--- /dev/null
++++ b/datasets/unified.py
+@@ -0,0 +1,722 @@
++import os
++import json
++import torch
++import numpy as np
++from pathlib import Path
++import re
++from PIL import Image
++import torchvision.transforms as T
++from torchvision.transforms import functional as TF
++import torch.utils.data as data
++from typing import List, Optional, Dict, Tuple
++import logging
++
++from datasets.colmap_utils import read_cameras_binary, read_images_binary, read_points3d_binary
++
++
++def detect_structure_type(scene_path: Path) -> str:
++    """Auto-detect the structure type of a scene folder."""
++    if (scene_path / "sparse" / "0").exists():
++        return "colmap"
++    elif (scene_path / "transforms.json").exists():
++        return "transforms"
++    elif any(scene_path.glob("*.png")) or any(scene_path.glob("*.jpg")):
++        return "images_only"
++    else:
++        return "failed"
++
++
++def find_image_files(scene_path: Path, image_subdir: str = "images") -> Dict[int, Path]:
++    """Find all image files in a scene directory, sorted in natural (numeric-aware) order."""
++    # First try the image subdirectory
++    img_dir = scene_path / image_subdir
++    if img_dir.exists():
++        search_dir = img_dir
++    else:
++        search_dir = scene_path
++    
++    # Common image extensions
++    extensions = [".png", ".jpg", ".jpeg", ".PNG", ".JPG", ".JPEG"]
++    image_files = []
++    for ext in extensions:
++        image_files.extend(search_dir.glob(f"*{ext}"))
++
++    # Sort using a natural key so that, e.g., 2 < 10 for names like frame_2.png
++    def natural_key(p: Path):
++        s = p.stem
++        parts = re.split(r"(\d+)", s)
++        return next((int(t) for t in parts if t.isdigit()), -1)
++
++    return {natural_key(p): p for p in sorted(image_files, key=natural_key)}
++
++
++def load_transforms_json(transforms_path: Path) -> Dict:
++    """Load transforms.json file."""
++    with open(transforms_path, 'r') as f:
++        data = json.load(f)
++    return data
++
++
++def load_test_split(scene_path: Path) -> Optional[Dict]:
++    """Load test split file if it exists."""
++    split_files = list(scene_path.glob("train_test_split.json"))
++    if split_files:
++        with open(split_files[0], 'r') as f:
++            return json.load(f)
++    return None
++
++
++class UnifiedDataset(data.Dataset):
++    """Unified dataset that can handle multiple folder structures."""
++    
++    def __init__(self, cfg, split: str = "test", get_cached_cam_ids_fn=None):
++        super().__init__()
++        
++        self.cfg = cfg
++        self.split = split
++        self.data_path = cfg.dataset.data_path
++        self.structure_type = getattr(cfg.dataset, 'structure_type', 'auto')
++        self.image_subdir = getattr(cfg.dataset, 'image_subdir', 'images')
++        self.mask_subdir = getattr(cfg.dataset, 'mask_subdir', 'masks')
++        self.mask_suffix = getattr(cfg.dataset, 'mask_suffix', '_mask')
++        self.pose_file = getattr(cfg.dataset, 'pose_file', 'transforms.json')
++        self.colmap_subdir = getattr(cfg.dataset, 'colmap_subdir', 'sparse/0')
++        
++        # Optional callback to get cached camera IDs from the model
++        self.get_cached_cam_ids_fn = get_cached_cam_ids_fn
++        
++        # Image processing settings
++        self.image_size = (cfg.dataset.height, cfg.dataset.width)
++        self.output_size = self.image_size
++        self.pad_border_aug = getattr(cfg.dataset, 'pad_border_aug', 32)
++        
++        # Set up transforms
++        self.to_tensor = T.ToTensor()
++        self.interp = Image.LANCZOS
++        if self.pad_border_aug != 0:
++            self.pad_border_fn = T.Pad((self.pad_border_aug, self.pad_border_aug))
++        
++        # Initialize dataset
++        self.scenes = []
++        self.test_pairs = []
++        # Cache for GT camera poses from dataset: {scene_path: numpy array of shape (N, 4, 4)}
++        self._gt_pose_cache = {}
++        # Cache for GT space distance matrices: {(scene_path, structure_type): distance_matrix}
++        self._distance_matrix_cache = {}
++        # Cache for RGB images: {(scene_path, frame_id): torch.Tensor}
++        self._rgb_cache = {}
++        self._discover_scenes()
++        self._load_test_splits()
++        
++        logging.info(f"Found {len(self.scenes)} scenes with {len(self.test_pairs)} test pairs")
++    
++    def _discover_scenes(self):
++        """Discover all scenes in the provided folders."""
++        folder = Path(self.data_path)
++        if not folder.exists():
++            logging.error(f"Folder {folder} does not exist, skipping")
++            raise ValueError(f"Folder {folder} does not exist, skipping")
++
++        is_scene = self._detect_structure_type(folder) != "failed"
++        if is_scene:
++            self.scenes.append(folder)
++            return
++
++
++        for subfolder in folder.iterdir():
++            if subfolder.is_dir():
++                self.scenes.append(subfolder)
++    
++    def _detect_structure_type(self, scene_path: Path) -> str:
++        """Detect structure type for a scene."""
++        if self.structure_type != 'auto':
++            return self.structure_type
++        return detect_structure_type(scene_path)
++    
++    def _load_test_splits(self):
++        """Load test splits for all scenes."""
++        
++        for scene_path in self.scenes:
++            structure_type = self._detect_structure_type(scene_path)
++            if structure_type == "failed":
++                raise ValueError(f"Failed to detect structure type for {scene_path}")
++            
++            # Load test split if available
++            split_data = load_test_split(scene_path)
++            if split_data:
++                train_ids = split_data.get('train_ids', [0])
++                test_ids = split_data.get('test_ids', [])
++            else:
++                raise ValueError(f"No test split found for {scene_path}")
++
++            image_files_check = find_image_files(scene_path, self.image_subdir)
++            train_ids = [i for i in train_ids if i in image_files_check]
++            test_ids  = [i for i in test_ids  if i in image_files_check]
++            original_all_ids = train_ids + test_ids
++            # Apply Rolling Nearest-Camera Traversal ordering
++            train_ids, test_ids = self._reorder_by_camera_traversal(
++                scene_path, structure_type, train_ids, test_ids
++            )
++            # Create test pairs (train_id, test_id)
++            for train_id in train_ids:
++                for idx, test_id in enumerate(test_ids):
++                    self.test_pairs.append({
++                        'scene_path': scene_path,
++                        'structure_type': structure_type,
++                        'train_id': train_id,
++                        'test_id': test_id,
++                        'is_first': idx == 0,
++                        'all_ids': original_all_ids
++                    })
++    
++    def _load_colmap_data(self, scene_path: Path):
++        """Load COLMAP data."""
++        colmap_path = scene_path / self.colmap_subdir
++        
++        cameras = read_cameras_binary(colmap_path / "cameras.bin")
++        images = read_images_binary(colmap_path / "images.bin")
++        
++        return cameras, images
++    
++    def _load_transforms_data(self, scene_path: Path):
++        """Load transforms.json data."""
++        transforms_path = scene_path / self.pose_file
++        return load_transforms_json(transforms_path)
++    
++    def _load_all_poses(self, scene_path: Path, structure_type: str) -> np.ndarray:
++        """Load all camera poses for a scene at once.
++        
++        Returns:
++            poses: numpy array of shape (N, 4, 4) where N is number of images
++        """
++        # Get all image files to determine number of poses needed
++        image_files = find_image_files(scene_path, self.image_subdir)
++        N = len(image_files)
++        poses = {}
++        
++        if structure_type == "colmap":
++            cameras, images = self._load_colmap_data(scene_path)
++            
++            for idx, (frame_id, image_file) in enumerate(image_files.items()):
++                image_name = image_file.name
++
++                # Find matching image in COLMAP data
++                colmap_image = None
++                for img_id, img_data in images.items():
++                    if img_data.name == image_name:
++                        colmap_image = img_data
++                        break
++                
++                if colmap_image is None:
++                    # Use identity if not found
++                    poses[frame_id] = np.eye(4, dtype=np.float32)
++                    continue
++                
++                # Convert COLMAP quaternion + translation to 4x4 matrix
++                qvec = colmap_image.qvec
++                tvec = colmap_image.tvec
++                
++                # Convert quaternion to rotation matrix
++                w, x, y, z = qvec
++                R = np.array([
++                    [1 - 2*y*y - 2*z*z, 2*x*y - 2*w*z, 2*x*z + 2*w*y],
++                    [2*x*y + 2*w*z, 1 - 2*x*x - 2*z*z, 2*y*z - 2*w*x],
++                    [2*x*z - 2*w*y, 2*y*z + 2*w*x, 1 - 2*x*x - 2*y*y]
++                ], dtype=np.float32)
++                
++                # COLMAP w2c to c2w conversion
++                c2w = np.eye(4, dtype=np.float32)
++                c2w[:3, :3] = R.T
++                c2w[:3, 3] = -R.T @ tvec
++                poses[frame_id] = c2w
++                
++        elif structure_type == "transforms":
++            transforms_data = self._load_transforms_data(scene_path)
++            frames = transforms_data.get('frames', [])
++            
++            for idx in range(N):
++                if idx < len(frames):
++                    transform_matrix = np.array(frames[idx]['transform_matrix'], dtype=np.float32)
++                    poses[idx] = transform_matrix
++                else:
++                    # Use identity if frame not found
++                    poses[idx] = np.eye(4, dtype=np.float32)
++        
++        else:  # images_only
++            # Use identity poses for images-only case
++            for idx in range(N):
++                poses[idx] = np.eye(4, dtype=np.float32)
++        
++        return poses
++    
++    def _get_camera_intrinsics(self, scene_path: Path, structure_type: str, frame_id: int):
++        """Get camera intrinsics for a frame."""
++        if structure_type == "colmap":
++            cameras, images = self._load_colmap_data(scene_path)
++            image_files = find_image_files(scene_path, self.image_subdir)
++            image_name = image_files[frame_id].name
++            
++            # Find matching image in COLMAP data
++            colmap_image = None
++            for img_id, img_data in images.items():
++                if img_data.name == image_name:
++                    colmap_image = img_data
++                    break
++            
++            if colmap_image is None:
++                raise ValueError(f"Image {image_name} not found in COLMAP data")
++            
++            camera = cameras[colmap_image.camera_id]
++            
++            # Convert COLMAP camera parameters to intrinsic matrix
++            if camera.model == "PINHOLE":
++                fx, fy, cx, cy = camera.params
++                K = np.array([
++                    [fx, 0, cx],
++                    [0, fy, cy],
++                    [0, 0, 1]
++                ], dtype=np.float32)
++            else:
++                raise ValueError(f"Unsupported camera model: {camera.model}")
++            
++            return K
++        
++        elif structure_type == "transforms":
++            transforms_data = self._load_transforms_data(scene_path)
++            
++            # Get camera parameters from transforms.json
++            if 'fl_x' in transforms_data:
++                fx = transforms_data['fl_x']
++                fy = transforms_data.get('fl_y', fx)
++                cx = transforms_data.get('cx', transforms_data.get('w', 512) / 2)
++                cy = transforms_data.get('cy', transforms_data.get('h', 512) / 2)
++            elif 'camera_angle_x' in transforms_data:
++                w = transforms_data.get('w', 512)
++                h = transforms_data.get('h', 512)
++                fx = w / (2 * np.tan(transforms_data['camera_angle_x'] / 2))
++                fy = fx
++                cx = w / 2
++                cy = h / 2
++            else:
++                # Default intrinsics
++                fx = fy = 525.0
++                cx = cy = 256.0
++            
++            K = np.array([
++                [fx, 0, cx],
++                [0, fy, cy],
++                [0, 0, 1]
++            ], dtype=np.float32)
++            
++            return K
++        
++        else:  # images_only
++            # Default intrinsics for images-only case
++            K = np.array([
++                [525.0, 0, 256.0],
++                [0, 525.0, 256.0],
++                [0, 0, 1]
++            ], dtype=np.float32)
++            return K
++    
++    def _get_camera_pose(self, scene_path: Path, structure_type: str, frame_id: int):
++        """Get camera pose for a frame using cached GT poses."""
++        cache_key = (str(scene_path), structure_type)
++        
++        # Load all GT poses for this scene if not cached
++        if cache_key not in self._gt_pose_cache:
++            self._gt_pose_cache[cache_key] = self._load_all_poses(scene_path, structure_type)
++        
++        poses = self._gt_pose_cache[cache_key]
++        
++        # Return the specific pose for this frame. ``poses`` is a dict keyed by
++        # the canonical frame id (a possibly-large, sparse integer such as 249 for
++        # DL3DV), so membership must be tested with ``in`` — never ``frame_id <
++        # len(poses)``, which silently returns identity for any frame id >= image
++        # count (e.g. every DL3DV train/test view) and renders from the wrong pose.
++        if frame_id in poses:
++            return poses[frame_id].copy()  # Return copy to avoid modifying cache
++        else:
++            # Return identity if frame_id is genuinely absent
++            return np.eye(4, dtype=np.float32)
++    
++    def _load_image(self, image_path: Path, cache_key: Optional[Tuple] = None):
++        """Load and process an image.
++        
++        Args:
++            image_path: Path to the image file
++            cache_key: Optional (scene_path, frame_id) tuple for caching
++        
++        Returns:
++            tensor: Processed image tensor
++        """
++        # Check cache first
++        if cache_key is not None and cache_key in self._rgb_cache:
++            return self._rgb_cache[cache_key].clone()
++        
++        img = Image.open(image_path).convert('RGB')
++        self.orig_size = (img.size[1], img.size[0]) # h, w
++        img = img.resize(self.image_size[::-1], self.interp)  # PIL takes (width, height)
++
++        tensor = self.to_tensor(img)  # C,H,W
++
++        # Optional symmetric border augmentation
++        if self.pad_border_aug != 0:
++            tensor = TF.pad(tensor, [self.pad_border_aug, self.pad_border_aug, self.pad_border_aug, self.pad_border_aug], fill=0.0)
++
++        # Cache if key provided
++        if cache_key is not None:
++            self._rgb_cache[cache_key] = tensor.clone()
++        
++        return tensor
++
++    def _load_mask(self, scene_path: Path, image_path: Path):
++        """Load visibility mask corresponding to an image if available.
++
++        - Looks for `<mask_subdir>/<stem><mask_suffix>.png` first.
++        - Falls back to `<mask_subdir>/<stem>.png` if the suffixed file does not exist.
++        - Resizes to the specified content size (`self.output_size`) using NEAREST.
++        - Does not apply any padding or border augmentation to masks.
++        - Returns a tensor of shape (1, H, W) in [0,1].
++        """
++        mask_dir = scene_path / self.mask_subdir
++        if not mask_dir.exists():
++            return None
++
++        stem = image_path.stem
++        if "_" in stem:
++            stem = stem.split("_")[1]
++
++        frame_id = int(stem)
++        # Try with suffix (e.g., 000004_mask.png)
++        cand1 = mask_dir / f"{frame_id:06d}{self.mask_suffix}.png"
++        mask_path = cand1 if cand1.exists() else None
++        if mask_path is None:
++            return None
++
++        try:
++            mask_img = Image.open(mask_path).convert('L')
++        except Exception:
++            return None
++
++        # Resize to the requested content size (no padding)
++        mask_img = mask_img.resize(self.output_size[::-1], Image.NEAREST)
++        mask_tensor = self.to_tensor(mask_img)  # (1,H,W), float [0,1]
++
++        return mask_tensor
++    
++    def _extract_camera_positions(self, scene_path: Path, structure_type: str, frame_ids: List[int]) -> np.ndarray:
++        """Extract camera positions from GT poses for distance computation.
++        
++        Returns:
++            positions: array of shape (N, 3) containing camera centers
++        """
++        cache_key = (str(scene_path), structure_type)
++        
++        # Load all GT poses for this scene if not cached
++        if cache_key not in self._gt_pose_cache:
++            self._gt_pose_cache[cache_key] = self._load_all_poses(scene_path, structure_type)
++        
++        poses = self._gt_pose_cache[cache_key]
++        
++        # Extract positions for requested frame_ids using numpy slicing
++        # Camera centers are the translation parts: poses[:, :3, 3]
++        positions = [poses[frame_id][:3, 3] for frame_id in frame_ids]  # Shape: (len(frame_ids), 3)
++        
++        return positions
++    
++    def _compute_distance_matrix(self, positions: np.ndarray) -> np.ndarray:
++        """Compute pairwise distance matrix for camera positions.
++        
++        Args:
++            positions: array of shape (N, 3) containing camera positions
++            
++        Returns:
++            D: distance matrix of shape (N, N)
++        """
++        N = len(positions)
++        D = np.zeros((N, N))
++        for i in range(N):
++            for j in range(N):
++                if i != j:
++                    D[i, j] = np.linalg.norm(positions[i] - positions[j])
++                else:
++                    D[i, j] = np.inf
++        return D
++    
++    def _rolling_nearest_camera_traversal(self, positions: np.ndarray, D: np.ndarray = None) -> List[int]:
++        """Rolling Nearest-Camera Traversal (Prim-style expansion).
++        
++        Iteratively find and evaluate the next camera that is closest to any camera 
++        already visited — effectively performing a rolling minimum-distance traversal.
++        
++        Args:
++            positions: array of shape (N, 3) containing camera positions
++            D: optional precomputed distance matrix
++            
++        Returns:
++            order: list of indices in traversal order
++        """
++        N = len(positions)
++        if N <= 1:
++            return list(range(N))
++        
++        # Step 1: Use precomputed distance matrix or compute it
++        if D is None:
++            D = self._compute_distance_matrix(positions)
++        
++        # Step 2: Initialize
++        seen = {0}  # start from the reference camera
++        order = [0]
++        min_dist = D[0, :].copy()  # distances from camera 0
++        min_dist[0] = np.inf  # ignore itself
++        
++        # Step 3: Iteratively expand
++        for _ in range(N - 1):
++            # Select j = argmin(min_dist) — the unseen camera closest to the current cluster
++            unseen_indices = [k for k in range(N) if k not in seen]
++            if not unseen_indices:
++                break
++                
++            j = min(unseen_indices, key=lambda k: min_dist[k])
++            
++            # Add j to seen and order
++            seen.add(j)
++            order.append(j)
++            
++            # For every unseen camera k, update its minimal connection distance
++            for k in range(N):
++                if k not in seen:
++                    min_dist[k] = min(min_dist[k], D[j, k])
++            
++            # Mark min_dist[j] = ∞
++            min_dist[j] = np.inf
++        
++        return order
++    
++    def _reorder_by_camera_traversal(self, scene_path: Path, structure_type: str, 
++                                   train_ids: List[int], test_ids: List[int]) -> Tuple[List[int], List[int]]:
++        """Reorder camera indices using Rolling Nearest-Camera Traversal.
++        
++        Args:
++            scene_path: path to scene
++            structure_type: type of scene structure
++            train_ids: list of training camera indices
++            test_ids: list of test camera indices
++            
++        Returns:
++            reordered_train_ids, reordered_test_ids
++        """
++        if len(test_ids) <= 1:
++            return train_ids, test_ids
++        
++        # Extract positions for all cameras (train + test)
++        all_ids = train_ids + test_ids
++        positions = self._extract_camera_positions(scene_path, structure_type, all_ids)
++        
++        # Compute and cache distance matrix
++        cache_key = (str(scene_path), structure_type, tuple(all_ids))
++        D = self._compute_distance_matrix(positions)
++        self._distance_matrix_cache[cache_key] = (D, all_ids)
++        
++        # Get traversal order
++        traversal_order = self._rolling_nearest_camera_traversal(positions, D)
++        
++        # Map back to original indices
++        reordered_all_ids = [all_ids[i] for i in traversal_order]
++        
++        # Separate back into train and test
++        reordered_train_ids = [idx for idx in reordered_all_ids if idx in train_ids]
++        reordered_test_ids = [idx for idx in reordered_all_ids if idx in test_ids]
++        
++        logging.info(f"Reordered {len(test_ids)} test cameras using spatial traversal")
++        return reordered_train_ids, reordered_test_ids
++    
++    def _find_closest_camera(self, scene_path: Path, structure_type: str, target_id: int, all_ids: List[int]) -> Optional[int]:
++        """Find the closest camera to a target camera among cached Flash3D poses.
++        
++        Args:
++            scene_path: path to scene
++            structure_type: type of scene structure
++            target_id: camera id to find closest neighbor for
++            all_ids: list of all camera ids in the scene
++            
++        Returns:
++            closest_id: id of the closest camera with cached Flash3D pose, or None if not found
++        """
++        cache_key = (str(scene_path), structure_type, tuple(all_ids))
++        
++        if cache_key not in self._distance_matrix_cache:
++            logging.warning(f"Distance matrix not cached for {cache_key}, skipping closest camera lookup")
++            return None
++        
++        D, cached_all_ids = self._distance_matrix_cache[cache_key]
++        
++        # Find index of target_id in all_ids
++        try:
++            target_idx = cached_all_ids.index(target_id)
++        except ValueError:
++            logging.warning(f"Target ID {target_id} not found in cached IDs")
++            return None
++        
++        # Get list of camera IDs that have cached Flash3D poses
++        scene_name = scene_path.name
++        if self.get_cached_cam_ids_fn is not None:
++            cached_cam_ids = self.get_cached_cam_ids_fn(scene_name)
++        else:
++            cached_cam_ids = []
++        
++        if not cached_cam_ids:
++            # No cached poses yet, return None
++            return None
++        
++        # Find closest camera among those with cached poses (excluding target itself)
++        distances = D[target_idx, :].copy()
++        
++        # Set distances to infinity for cameras without cached poses or for target itself
++        for idx, cam_id in enumerate(cached_all_ids):
++            if cam_id not in cached_cam_ids or cam_id == target_id:
++                distances[idx] = np.inf
++        
++        # Find minimum distance
++        if np.all(np.isinf(distances)):
++            logging.error(f"No cached Flash3D poses found for scene {scene_path.name}")
++            return None
++        
++        closest_idx = np.argmin(distances)
++        closest_id = cached_all_ids[closest_idx]
++        
++        return closest_id
++   
++    def __len__(self):
++        return len(self.test_pairs)
++    
++    def __getitem__(self, index):
++        pair = self.test_pairs[index]
++        scene_path = pair['scene_path']
++        structure_type = pair['structure_type']
++        train_id = pair['train_id']
++        test_id = pair['test_id']
++        is_first = pair['is_first']
++        all_ids = pair['all_ids']
++
++        # Find closest camera to test camera in GT space
++        closest_cam_id = self._find_closest_camera(scene_path, structure_type, test_id, all_ids)
++
++        # Get image files
++        image_files = find_image_files(scene_path, self.image_subdir)
++        
++        # Load images (with caching)
++        train_img = self._load_image(image_files[train_id], cache_key=(str(scene_path), train_id))
++        test_img = self._load_image(image_files[test_id], cache_key=(str(scene_path), test_id))
++        
++        # Load closest camera RGB if available
++        closest_cam_rgb = None
++        if closest_cam_id is not None and closest_cam_id >= 0:
++            closest_cam_rgb = self._load_image(image_files[closest_cam_id], cache_key=(str(scene_path), closest_cam_id))
++        
++        # Get camera parameters
++        train_K = self._get_camera_intrinsics(scene_path, structure_type, train_id)
++        test_K = self._get_camera_intrinsics(scene_path, structure_type, test_id)
++        
++        train_pose = self._get_camera_pose(scene_path, structure_type, train_id)
++        test_pose = self._get_camera_pose(scene_path, structure_type, test_id)
++        
++        # Get original image sizes  
++        train_img_pil = Image.open(image_files[train_id]).convert('RGB')
++        test_img_pil = Image.open(image_files[test_id]).convert('RGB')
++        train_orig_size = train_img_pil.size  # (width, height)
++        test_orig_size = test_img_pil.size
++        
++        # Scale intrinsics from original resolution to the model's image_size
++        train_K_padded = train_K.copy()
++        train_K_padded[0, :] *= self.image_size[1] / train_orig_size[0]
++        train_K_padded[1, :] *= self.image_size[0] / train_orig_size[1]
++
++        test_K_padded = test_K.copy()
++        test_K_padded[0, :] *= self.image_size[1] / test_orig_size[0]
++        test_K_padded[1, :] *= self.image_size[0] / test_orig_size[1]
++
++        # Optionally apply symmetric border augmentation
++        #    This grows the canvas to (W + 2*b, H + 2*b)
++        if self.pad_border_aug != 0:
++            b = float(self.pad_border_aug)
++            s_bx = (self.image_size[1] + 2.0 * b) / max(1.0, self.image_size[1])
++            s_by = (self.image_size[0] + 2.0 * b) / max(1.0, self.image_size[0])
++
++            def apply_border_rule(K_in: np.ndarray) -> np.ndarray:
++                K_out = K_in.copy()
++                # Scale focal lengths
++                K_out[0, 0] = K_in[0, 0] * s_bx
++                K_out[1, 1] = K_in[1, 1] * s_by
++                # Shift principal point by b (each side), then scale
++                K_out[0, 2] = (K_in[0, 2] + b) * s_bx
++                K_out[1, 2] = (K_in[1, 2] + b) * s_by
++                return K_out
++
++            train_K_src = apply_border_rule(train_K_padded)
++            test_K_src = apply_border_rule(test_K_padded)
++        else:
++            # No border augmentation; K_src is the padded K
++            train_K_src = train_K_padded.copy()
++            test_K_src = test_K_padded.copy()
++        
++        # Create scene identifier with both train and test frame info
++        scene_name = scene_path.name
++        frame_id = f"test+{scene_name}+{train_id}+{test_id}"
++        
++        inputs = {
++            ("frame_id", 0): frame_id,
++            ("color", 0, 0): train_img,
++            ("color", 1, 0): test_img,
++            # K_tgt corresponds to the zero-padded canvas (divisible by 32), no border aug
++            ("K_tgt", 0): torch.from_numpy(train_K_padded),
++            ("K_tgt", 1): torch.from_numpy(test_K_padded),
++            # K_src is the intrinsics matching the encoder/backproject image (with border aug)
++            ("K_src", 0): torch.from_numpy(train_K_src),
++            ("K_src", 1): torch.from_numpy(test_K_src),
++            ("inv_K_src", 0): torch.from_numpy(np.linalg.pinv(train_K_src)),
++            ("inv_K_src", 1): torch.from_numpy(np.linalg.pinv(test_K_src)),
++            ("T_c2w", 0): torch.from_numpy(train_pose),
++            ("T_c2w", 1): torch.from_numpy(test_pose),
++            ("T_w2c", 0): torch.from_numpy(np.linalg.inv(train_pose)),
++            ("T_w2c", 1): torch.from_numpy(np.linalg.inv(test_pose)),
++        }
++
++        # Load visibility masks if available (store per-frame keys (0) and (1))
++        test_mask = self._load_mask(scene_path, image_files[test_id])
++        if test_mask is not None:
++            inputs[("mask", 1, 0)] = test_mask
++        train_mask = self._load_mask(scene_path, image_files[train_id])
++        if train_mask is not None:
++            inputs[("mask", 0, 0)] = train_mask
++
++        # Always add color_aug tensors (same as regular color if color_aug is disabled)
++        inputs[("color_aug", 0, 0)] = train_img
++        inputs[("color_aug", 1, 0)] = test_img
++
++        # Store crop info for evaluation: original content size
++        inputs[("orig_size", 0)] = torch.tensor([self.output_size[0], self.output_size[1]], dtype=torch.int32)
++        # orig_K_tgt is the intrinsics at the orig_size canvas (== image_size here),
++        # used by the renderer alongside ("orig_size", 0). Must match the canvas
++        # resolution, not the raw COLMAP-native resolution.
++        inputs[("orig_K_tgt", 0)] = torch.from_numpy(train_K_padded)
++        inputs[("orig_K_tgt", 1)] = torch.from_numpy(test_K_padded)
++        inputs[("orig_K_src", 0)] = torch.from_numpy(train_K_src)
++        inputs[("orig_K_src", 1)] = torch.from_numpy(test_K_src)
++        inputs[("orig_inv_K_src", 0)] = torch.from_numpy(np.linalg.pinv(train_K_src))
++        inputs[("orig_inv_K_src", 1)] = torch.from_numpy(np.linalg.pinv(test_K_src))
++
++        inputs["is_first"] = is_first
++        
++        # Add closest camera information for pose initialization
++        if closest_cam_id is not None:
++            inputs["closest_cam_id"] = torch.tensor(closest_cam_id, dtype=torch.int32)
++        else:
++            inputs["closest_cam_id"] = torch.tensor(-1, dtype=torch.int32)  # No valid closest camera found
++        
++        # Add closest camera RGB if available
++        if closest_cam_rgb is not None:
++            inputs[("closest_cam_rgb", 0)] = closest_cam_rgb
++
++        return inputs
+\ No newline at end of file
+diff --git a/evaluate_unifi.py b/evaluate_unifi.py
+new file mode 100644
+index 0000000..6bd8ef0
+--- /dev/null
++++ b/evaluate_unifi.py
+@@ -0,0 +1,217 @@
++import os
++import hydra
++import torch
++import numpy as np
++from tqdm import tqdm
++from pathlib import Path
++from omegaconf import DictConfig, OmegaConf
++from hydra.core.hydra_config import HydraConfig
++from matplotlib import pyplot as plt
++from PIL import Image
++
++
++def _resize_hwc_lanczos(arr: np.ndarray, target_hw):
++    """LANCZOS-resize a (H,W,C) float array in [0,1] to (H,W)=target_hw."""
++    H, W = int(target_hw[0]), int(target_hw[1])
++    if arr.shape[0] == H and arr.shape[1] == W:
++        return arr
++    u8 = (np.clip(arr, 0.0, 1.0) * 255).astype(np.uint8)
++    pil = Image.fromarray(u8)
++    pil = pil.resize((W, H), Image.LANCZOS)
++    return np.asarray(pil).astype(arr.dtype) / 255.0
++
++from models.model import GaussianPredictor, to_device
++from datasets.unified import UnifiedDataset
++from torch.utils.data import DataLoader
++from misc.visualise_3d import save_ply
++
++
++def get_model_instance(model):
++    """Unwraps model from EMA object."""
++    return model.ema_model if type(model).__name__ == "EMA" else model
++
++
++def render_unified(model, cfg, dataloader, device=None, save_vis=False):
++    """Render model predictions on unified dataset and save visuals (no metrics)."""
++    model_model = get_model_instance(model)
++    model_model.set_eval()
++
++    # Resize-vs-config experiment: if set, post-resize saved pred/gt/mask from
++    # the model's ×32-aligned internal shape down to the exact preset shape.
++    target_shape = None
++    if hasattr(cfg, "test") and OmegaConf.select(cfg, "test.target_shape") is not None:
++        target_shape = tuple(int(x) for x in cfg.test.target_shape)
++
++    for batch_idx, inputs in enumerate(tqdm(dataloader, desc="Rendering")):
++        if ('mask', 1, 0) not in inputs:
++            continue
++
++        if device is not None:
++            to_device(inputs, device)
++
++        # Set target frame IDs for the model
++        inputs["target_frame_ids"] = [1]  # Only render the test frame
++
++        # Get scene name and frame info for visualization / point cloud export
++        frame_id_str = inputs[("frame_id", 0)][0]
++        if "+" in frame_id_str:
++            parts = frame_id_str.split("+")
++            scene_name = parts[1]
++            train_frame = parts[2] if len(parts) > 2 else "0"
++            test_frame = parts[3] if len(parts) > 3 else "1"
++        else:
++            scene_name = f"scene_{batch_idx}"
++            train_frame = "0"
++            test_frame = "1"
++
++        with torch.no_grad():
++            outputs = model(inputs)
++
++        # Render the test frame
++        pred = outputs[('color_gauss', 1, 0)]
++        gt = inputs[('color', 1, 0)]
++
++        # Create canonical unifi layout directories: <scene>/{gt, renders, mask}/
++        # (hydra.run.dir is set to the per-scene results root, so writing
++        # to ``./`` lands directly in the canonical scene root expected by
++        # ``metrics_unifi.py`` — no separate prepare step is needed.)
++        if save_vis:
++            out_out_dir = Path(".")
++            out_pred_dir = out_out_dir / "renders"
++            out_pred_dir.mkdir(parents=True, exist_ok=True)
++            out_gt_dir = out_out_dir / "gt"
++            out_gt_dir.mkdir(parents=True, exist_ok=True)
++            out_mask_dir = out_out_dir / "mask"
++            out_mask_dir.mkdir(parents=True, exist_ok=True)
++
++        # Save visualizations
++        if save_vis:
++            save_pred = pred.detach().clone()
++            save_gt = gt.detach().clone()
++
++            # Check for mask
++            has_mask = ('mask', 1, 0) in inputs
++            filename = f"frame_{test_frame}.png"
++            m = None
++            if has_mask:
++                m = inputs[('mask', 1, 0)].expand_as(pred).to(pred.device)
++                mask_np = m[0].clip(0.0, 1.0).permute(1, 2, 0).detach().cpu().numpy()
++                if target_shape is not None:
++                    mask_np = _resize_hwc_lanczos(mask_np, target_shape)
++                plt.imsave(str(out_mask_dir / filename), mask_np)
++            else:
++                # Create placeholder mask (all white)
++                placeholder_mask = np.ones((pred.shape[2], pred.shape[3], 3), dtype=np.float32)
++                if target_shape is not None:
++                    placeholder_mask = _resize_hwc_lanczos(placeholder_mask, target_shape)
++                plt.imsave(str(out_mask_dir / filename), placeholder_mask)
++                m = placeholder_mask
++
++            # Save individual prediction and ground truth (without border effects)
++            pred_np = save_pred[0].clip(0.0, 1.0).permute(1, 2, 0).detach().cpu().numpy()
++            gt_np = save_gt[0].clip(0.0, 1.0).permute(1, 2, 0).detach().cpu().numpy()
++            if target_shape is not None:
++                pred_np = _resize_hwc_lanczos(pred_np, target_shape)
++                gt_np = _resize_hwc_lanczos(gt_np, target_shape)
++            plt.imsave(str(out_pred_dir / filename), pred_np)
++            plt.imsave(str(out_gt_dir / filename), gt_np)
++
++            # Apply border visualization for comparison image
++            pred_masked = pred.clone()
++            gt_masked = gt.clone()
++
++            # Apply semi-transparent grey (alpha=0.7)
++            grey_color = torch.tensor([0.7, 0.3, 0.3], device=pred.device).view(1, 3, 1, 1)
++            alpha = 0.7
++
++            m = 1 - m
++            pred_masked = pred * (1 - m * alpha) + grey_color * (m * alpha)
++            gt_masked = gt * (1 - m * alpha) + grey_color * (m * alpha)
++
++            pred_masked_np = pred_masked[0].clip(0.0, 1.0).permute(1, 2, 0).detach().cpu().numpy()
++            gt_masked_np = gt_masked[0].clip(0.0, 1.0).permute(1, 2, 0).detach().cpu().numpy()
++
++            # Save comparison (gt left, pred right) into a namespaced debug dir
++            # so it does not pollute the canonical scene-root layout.
++            debug_dir = out_out_dir / "debug_comparison"
++            debug_dir.mkdir(parents=True, exist_ok=True)
++            combined_img = np.concatenate((gt_masked_np, pred_masked_np), axis=1)
++            plt.imsave(str(debug_dir / f"comparison_frame_{test_frame}.png"), combined_img)
++
++
++@hydra.main(
++    config_path="configs",
++    config_name="config",
++    version_base=None
++)
++def main(cfg: DictConfig):
++    print("Current directory:", os.getcwd())
++    hydra_cfg = HydraConfig.get()
++    output_dir = hydra_cfg['runtime']['output_dir']
++    os.chdir(output_dir)
++    print("Working dir:", output_dir)
++
++    # Force batch size to 1 for evaluation
++    cfg.data_loader.batch_size = 1
++    cfg.data_loader.num_workers = 0
++
++    # Get evaluation parameters
++    start_idx = getattr(cfg.test, 'start_idx', 0)
++    num = getattr(cfg.test, 'num', None)
++    save_vis = cfg.eval.save_vis
++
++    # Save configs
++    with open("hydra_cfg.yaml", "w") as f:
++        f.write(OmegaConf.to_yaml(hydra_cfg))
++    with open("config.yaml", "w") as f:
++        f.write(OmegaConf.to_yaml(cfg))
++
++    cfg_use = cfg
++
++    # Load model
++    model = GaussianPredictor(cfg_use)
++    device = torch.device("cuda:0")
++    model.to(device)
++
++    ckpt_dir = next((d for d in model.checkpoint_dirs() if d.exists() and any(d.glob("model_*.pth"))), None)
++    if ckpt_dir is None:
++        candidates = [str(d) for d in model.checkpoint_dirs()]
++        raise ValueError(f"No checkpoint found in any candidate directory: {candidates}")
++    model.load_model(ckpt_dir, ckpt_ids=0)
++
++    # Create unified dataset with callback to model's pose cache
++    dataset = UnifiedDataset(
++        cfg_use,
++        split="test",
++        get_cached_cam_ids_fn=model.get_cached_cam_ids
++    )
++
++    # Create subset if needed
++    if num is not None and num != -1:
++        end_idx = min(start_idx + num, len(dataset))
++        subset_indices = list(range(start_idx, end_idx))
++        dataset = torch.utils.data.Subset(dataset, subset_indices)
++        print(f"Rendering samples {start_idx} to {end_idx} ({len(subset_indices)} total)")
++    else:
++        print(f"Rendering all {len(dataset)} samples")
++
++    # Create dataloader
++    dataloader = DataLoader(
++        dataset,
++        batch_size=cfg_use.data_loader.batch_size,
++        num_workers=cfg_use.data_loader.num_workers,
++        shuffle=False
++    )
++
++    # Run rendering (no metrics — score with the repo's src/eval/metrics_unifi.py)
++    render_unified(
++        model, cfg, dataloader,
++        device=device, save_vis=save_vis
++    )
++
++    if save_vis:
++        print("Visualizations saved to ./{gt,renders,mask}/ (canonical unifi layout)")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/misc/cam_utils.py b/misc/cam_utils.py
+new file mode 100644
+index 0000000..fee4a61
+--- /dev/null
++++ b/misc/cam_utils.py
+@@ -0,0 +1,80 @@
++"""
++se(3) pose update for test-time pose optimization (TTO).
++
++Written for this repository from the textbook closed forms of the SO(3) and SE(3)
++exponential maps (Rodrigues' formula and the left Jacobian of SO(3); see e.g. Barfoot,
++"State Estimation for Robotics", sec. 7.1, or Sola et al., "A micro Lie theory for state
++estimation in robotics", 2018). It is not copied from another code base.
++
++Same file as baselines/pf3plat/cam_utils.py. Convention: a twist tau = [rho, theta]
++(translation part first, then axis-angle) left-multiplies the world-to-camera matrix,
++
++    w2c_new = Exp(tau) @ w2c        <=>        c2w_new = c2w @ Exp(-tau)
++
++with Exp(tau) = [[R, J rho], [0, 1]], where, for t = |theta| and K = hat(theta),
++
++    R = I + a K + b K^2          a = sin(t) / t
++    J = I + b K + c K^2          b = (1 - cos(t)) / t^2
++                                 c = (t - sin(t)) / t^3
++"""
++import torch
++from jaxtyping import Float
++from torch import Tensor
++
++# Below this squared angle the coefficients a, b, c come from their Taylor series; the
++# closed forms lose all float32 precision there (1 - cos(t) rounds to 0).
++_SERIES_BELOW_SQ = 1e-4
++
++
++def hat(w: Float[Tensor, "*batch 3"]) -> Float[Tensor, "*batch 3 3"]:
++    """Cross-product matrix: hat(w) @ v == cross(w, v)."""
++    x, y, z = w.unbind(dim=-1)
++    o = torch.zeros_like(x)
++    rows = [o, -z, y, z, o, -x, -y, x, o]
++    return torch.stack(rows, dim=-1).reshape(*w.shape[:-1], 3, 3)
++
++
++def _exp_coefficients(t_sq: Tensor) -> tuple[Tensor, Tensor, Tensor]:
++    """a = sin t / t, b = (1 - cos t) / t^2, c = (t - sin t) / t^3, given t^2."""
++    small = t_sq < _SERIES_BELOW_SQ
++    safe_sq = torch.where(small, torch.ones_like(t_sq), t_sq)
++    t = safe_sq.sqrt()
++    a = torch.where(small, 1 - t_sq / 6 * (1 - t_sq / 20), t.sin() / t)
++    b = torch.where(small, 0.5 - t_sq / 24 * (1 - t_sq / 30), (1 - t.cos()) / safe_sq)
++    c = torch.where(small, 1 / 6 - t_sq / 120 * (1 - t_sq / 42), (t - t.sin()) / (safe_sq * t))
++    return a, b, c
++
++
++def se3_exp(tau: Float[Tensor, "*batch 6"]) -> Float[Tensor, "*batch 4 4"]:
++    """Exponential map se(3) -> SE(3) for tau = [rho, theta]."""
++    rho, theta = tau[..., :3], tau[..., 3:]
++    K = hat(theta)
++    K2 = K @ K
++    a, b, c = (k[..., None, None] for k in _exp_coefficients((theta * theta).sum(dim=-1)))
++    eye = torch.eye(3, dtype=tau.dtype, device=tau.device)
++    T = torch.zeros(*tau.shape[:-1], 4, 4, dtype=tau.dtype, device=tau.device)
++    T[..., :3, :3] = eye + a * K + b * K2
++    T[..., :3, 3] = ((eye + b * K + c * K2) @ rho[..., None])[..., 0]
++    T[..., 3, 3] = 1
++    return T
++
++
++def update_pose(
++    cam_trans_delta: Float[Tensor, "batch 3"],
++    cam_rot_delta: Float[Tensor, "batch 3"],
++    extrinsics: Float[Tensor, "batch 4 4"],
++) -> Float[Tensor, "batch 4 4"]:
++    """
++    Fold a camera-frame twist into camera-to-world poses.
++
++    Args:
++        cam_trans_delta: [B, 3] rho, the translation part of the twist
++        cam_rot_delta: [B, 3] theta, the axis-angle part of the twist
++        extrinsics: [B, 4, 4] current camera-to-world
++
++    Returns:
++        [B, 4, 4] camera-to-world of w2c_new = Exp([rho, theta]) @ w2c, computed as
++        c2w @ Exp(-[rho, theta]) so that no matrix is inverted.
++    """
++    tau = torch.cat([cam_trans_delta, cam_rot_delta], dim=-1)
++    return extrinsics @ se3_exp(-tau)
+diff --git a/misc/util.py b/misc/util.py
+index 3e6ff6e..e814b64 100644
+--- a/misc/util.py
++++ b/misc/util.py
+@@ -22,4 +22,4 @@ def sec_to_hm_str(t):
+     e.g. 10239 -> '02h50m39s'
+     """
+     h, m, s = sec_to_hm(t)
+-    return "{:02d}h{:02d}m{:02d}s".format(h, m, s)
++    return "{:02d}h{:02d}m{:02d}s".format(h, m, s)
+\ No newline at end of file
+diff --git a/misc/visualise_3d.py b/misc/visualise_3d.py
+index 0c3e6d9..e503b35 100644
+--- a/misc/visualise_3d.py
++++ b/misc/visualise_3d.py
+@@ -77,9 +77,9 @@ def vis_2d_offsets(model, inputs, outputs, out_dir, frame_id):
+     # pdb.set_trace()
+ 
+ 
+-def construct_list_of_attributes(num_rest: int) -> list[str]:
+-    attributes = ["x", "y", "z", "nx", "ny", "nz"]
+-    for i in range(3):
++def construct_list_of_attributes(num_dc: int, num_rest: int) -> list[str]:
++    attributes = ["x", "y", "z", "nx", "ny", "nz", "red", "green", "blue"]
++    for i in range(num_dc):
+         attributes.append(f"f_dc_{i}")
+     for i in range(num_rest):
+         attributes.append(f"f_rest_{i}")
+@@ -142,19 +142,39 @@ def export_ply(
+     # Since our axes are swizzled for the spherical harmonics, we only export the DC
+     # band.
+     harmonics_view_invariant = harmonics
+-
+-    dtype_full = [(attribute, "f4") for attribute in construct_list_of_attributes(0)]
++    # Map DC spherical harmonic coefficients to an RGB color for inspection.
++    colors = torch.sigmoid(harmonics_view_invariant[..., :3]).clamp_(0.0, 1.0)
++
++    num_dc = harmonics_view_invariant.shape[-1]
++    attribute_names = construct_list_of_attributes(num_dc, 0)
++    dtype_full = [
++        (name, "u1") if name in {"red", "green", "blue"} else (name, "f4")
++        for name in attribute_names
++    ]
+     elements = np.empty(means.shape[0], dtype=dtype_full)
++
++    means_np = means.detach().cpu().numpy().astype(np.float32)
++    normals_np = torch.zeros_like(means).detach().cpu().numpy().astype(np.float32)
++    colors_np = (colors.detach().cpu().numpy() * 255.0).round().clip(0, 255).astype(np.float32)
++    harmonics_np = harmonics_view_invariant.detach().cpu().contiguous().numpy().astype(np.float32)
++    opacities_np = opacities.detach().cpu().numpy().astype(np.float32)
++    if opacities_np.ndim == 1:
++        opacities_np = opacities_np[:, None]
++    scales_np = scales.log().detach().cpu().numpy().astype(np.float32)
++    rotations_np = rotations.astype(np.float32)
++
+     attributes = (
+-        means.detach().cpu().numpy(),
+-        torch.zeros_like(means).detach().cpu().numpy(),
+-        harmonics_view_invariant.detach().cpu().contiguous().numpy(),
+-        opacities.detach().cpu().numpy(),
+-        scales.log().detach().cpu().numpy(),
+-        rotations,
++        means_np,
++        normals_np,
++        colors_np,
++        harmonics_np,
++        opacities_np,
++        scales_np,
++        rotations_np,
+     )
+     attributes = np.concatenate(attributes, axis=1)
+     elements[:] = list(map(tuple, attributes))
++
+     path.parent.mkdir(exist_ok=True, parents=True)
+     PlyData([PlyElement.describe(elements, "vertex")]).write(path)
+ 
+diff --git a/models/decoder/gauss_util.py b/models/decoder/gauss_util.py
+index b8038c8..57bd51b 100644
+--- a/models/decoder/gauss_util.py
++++ b/models/decoder/gauss_util.py
+@@ -71,7 +71,9 @@ def render_predicted(cfg,
+                      bg_color : torch.Tensor, 
+                      max_sh_degree,
+                      scaling_modifier = 1.0, 
+-                     override_color = None):
++                     override_color = None,
++                     cam_rot_delta = None,
++                     cam_trans_delta = None):
+     """
+     Render the scene. 
+     
+@@ -147,7 +149,9 @@ def render_predicted(cfg,
+         opacities = opacity,
+         scales = scales,
+         rotations = rotations,
+-        cov3D_precomp = cov3D_precomp
++        cov3D_precomp = cov3D_precomp,
++        theta = cam_rot_delta,
++        rho = cam_trans_delta
+     )
+     rendered_image, radii = outputs[:2]
+     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
+@@ -165,4 +169,4 @@ def render_predicted(cfg,
+     if len(outputs) >= 5:
+         n_touched = outputs[4]
+ 
+-    return output
++    return output
+\ No newline at end of file
+diff --git a/models/encoder/unidepth_encoder.py b/models/encoder/unidepth_encoder.py
+index 7b3f4bd..de291ec 100644
+--- a/models/encoder/unidepth_encoder.py
++++ b/models/encoder/unidepth_encoder.py
+@@ -11,10 +11,12 @@ class UniDepthExtended(nn.Module):
+         super().__init__()
+ 
+         self.cfg = cfg
++        # UniDepth code pinned to the commit the paper run used (upstream main, unchanged since
++        # 2025-05-18); skip_validation lets torch.hub accept a commit sha as the ref.
+         self.unidepth = torch.hub.load(
+-            "lpiccinelli-eth/UniDepth", "UniDepth", version=cfg.model.depth.version, 
+-            backbone=cfg.model.depth.backbone, pretrained=True, trust_repo=True, 
+-            force_reload=True
++            "lpiccinelli-eth/UniDepth:8d8cfe4c7ee15297099983607febf0d4f32eb3d6", "UniDepth",
++            version=cfg.model.depth.version, backbone=cfg.model.depth.backbone,
++            pretrained=True, trust_repo=True, skip_validation=True
+         )
+ 
+         self.parameters_to_train = []
+@@ -68,6 +70,11 @@ class UniDepthExtended(nn.Module):
+             input = torch.cat([inputs["color_aug", 0, 0], depth_outs["depth"] / 20.0], dim=1)
+         else:
+             input = inputs["color_aug", 0, 0]
++        # orig_h, orig_w = inputs[("orig_size", 0)][0]
++        # h, w = input.shape[-2:]
++        # pad_x = (w - orig_w) // 2
++        # pad_y = (h - orig_h) // 2
++        # input = input[..., pad_y:pad_y+orig_h, pad_x:pad_x+orig_w]
+         encoded_features = self.encoder(input)
+         # predict multiple gaussian depths
+         if self.cfg.model.gaussians_per_pixel > 1:
+diff --git a/models/model.py b/models/model.py
+index 13c914c..0dcbfe2 100644
+--- a/models/model.py
++++ b/models/model.py
+@@ -1,15 +1,26 @@
+-import torch
+ import logging
++import math
++import os
+ import time
+-import torch.nn as nn
+-
+ from pathlib import Path
++
++import cv2
++import lpips
++import numpy as np
++import torch
++import torch.nn as nn
++import torchvision.transforms.functional as F
+ from einops import rearrange
+ 
+-from models.encoder.layers import BackprojectDepth
+-from models.decoder.gauss_util import focal2fov, getProjectionMatrix, K_to_NDC_pp, render_predicted
+-from misc.util import add_source_frame_id
+ from misc.depth import estimate_depth_scale, estimate_depth_scale_ransac
++from misc.cam_utils import update_pose
++from misc.util import add_source_frame_id
++from models.decoder.gauss_util import (K_to_NDC_pp, focal2fov,
++                                       getProjectionMatrix, render_predicted)
++from models.encoder.layers import BackprojectDepth
++
++TORCH_COMPILED = 0
++
+ 
+ def default_param_group(model):
+     return [{'params': model.parameters()}]
+@@ -22,6 +33,7 @@ def to_device(inputs, device):
+     return inputs
+ 
+ 
++
+ class GaussianPredictor(nn.Module):
+     def __init__(self, cfg):
+         super().__init__()
+@@ -30,6 +42,9 @@ class GaussianPredictor(nn.Module):
+         # checking height and width are multiples of 32
+         assert cfg.dataset.width % 32 == 0 and cfg.dataset.height % 32 == 0, "'width' and 'height' must be a multiple of 32"
+ 
++        # Initialize LPIPS loss
++        self.lpips_loss = lpips.LPIPS(net='vgg').to(cfg.device if hasattr(cfg, 'device') else 'cuda')
++
+         models = {}
+         self.parameters_to_train = []
+ 
+@@ -40,7 +55,11 @@ class GaussianPredictor(nn.Module):
+             self.parameters_to_train += models["unidepth_extended"].get_parameter_groups()
+ 
+         self.models = nn.ModuleDict(models)
++        self.spatial_lpips = lpips.LPIPS(net="vgg", spatial=True)
+         self.set_backproject()
++        
++        # Cache for Flash3D estimated/refined camera poses: {(scene_name, cam_id): c2w_matrix}
++        self._flash3d_pose_cache = {}
+ 
+     def set_backproject(self):
+         cfg = self.cfg
+@@ -90,6 +109,26 @@ class GaussianPredictor(nn.Module):
+     def is_train(self):
+         return self._is_train
+     
++    def clear_pose_cache(self):
++        """Clear the Flash3D estimated pose cache (useful when starting a new scene)"""
++        self._flash3d_pose_cache.clear()
++        logging.info("Cleared Flash3D estimated pose cache")
++    
++    def get_cached_cam_ids(self, scene_name: str) -> list:
++        """Get list of camera IDs that have cached Flash3D poses for a given scene.
++        
++        Args:
++            scene_name: name of the scene
++            
++        Returns:
++            List of camera IDs that have cached poses
++        """
++        cached_ids = []
++        for (cached_scene, cam_id) in self._flash3d_pose_cache.keys():
++            if cached_scene == scene_name:
++                cached_ids.append(cam_id)
++        return cached_ids
++    
+     def forward(self, inputs):
+         cfg = self.cfg
+         if "unidepth" in cfg.model.name:
+@@ -162,7 +201,18 @@ class GaussianPredictor(nn.Module):
+                                  self.cfg.dataset.pad_border_aug:depth_padded.shape[2]-self.cfg.dataset.pad_border_aug,
+                                  self.cfg.dataset.pad_border_aug:depth_padded.shape[3]-self.cfg.dataset.pad_border_aug]
+             sparse_depth = inputs[("depth_sparse", 0)]
+-            
++
++            # depth: [2, 1, W, H]
++            # sparse_depth: list([N, 3]) xyd calculated from colmap, len(sparse_depth) = 1
++
++            # In the loop below
++            # depth_k: [1, 1, W, H] 
++            # sparse_depth_k: [N, 3]
++
++            # depth.max() = 58.6577
++            # depth.min() = 1.047699213027954
++            # depth.mean() = 3.704448699951172
++
+             scales = []
+             for k in range(B):
+                 depth_k = depth[[k * self.cfg.model.gaussians_per_pixel], ...]
+@@ -191,7 +241,6 @@ class GaussianPredictor(nn.Module):
+         Generated images are saved into the `outputs` dictionary.
+         """
+         cfg = self.cfg
+-        B, _, H, W = inputs["color", 0, 0].shape
+         for scale in [0]: #cfg.model.scales:
+             pos_input_frame = outputs["gauss_means"].float()
+             K = inputs[("K_tgt", 0)]
+@@ -199,10 +248,38 @@ class GaussianPredictor(nn.Module):
+             dtype = pos_input_frame.dtype
+ 
+             frame_ids = self.all_frame_ids(inputs)
++            scene_name = inputs[("frame_id", 0)][0].split("+")[1]
+ 
+             for frame_id in frame_ids:
+-                if frame_id == 0:
++                B, _, H, W = inputs["color", 0, 0].shape
++                if cfg.test.pose_feature_matching or frame_id == 0:
++                    # Initialize T based on closest camera's estimated pose if available
++                    # (1, 4, 4)
+                     T = torch.eye(4, dtype=dtype, device=device).unsqueeze(0).repeat(B, 1, 1)
++                    closest_cam_id = -1
++
++                    # Try to use closest camera's pose as initialization
++                    if cfg.test.pose_feature_matching and frame_id != 0:
++                        for b in range(B):
++                            frame_id_str = inputs[("frame_id", 0)][b]
++                            parts = frame_id_str.split("+")
++                            scene_name = parts[1]
++                            current_cam_id = int(parts[3])  # test_id from frame_id
++                            
++                            # Get closest camera id from inputs (handle both tensor and list/int)
++                            closest_cam_id_raw = inputs.get("closest_cam_id", 
++                                                    torch.tensor([-1]))
++                            closest_cam_id = closest_cam_id_raw.item()
++                            
++                            # Look up cached Flash3D pose for closest camera
++                            # If the closest camera is not cached, fallback using identity matrix
++                            
++                            if closest_cam_id > 0:
++                                cache_key = (scene_name, closest_cam_id)
++                                if cache_key in self._flash3d_pose_cache:
++                                    T[0] = self._flash3d_pose_cache[cache_key]
++                                    logging.info(f"Using cached camera {closest_cam_id} for camera {current_cam_id}")
++                                    
+                 else:
+                     if ('cam_T_cam', 0, frame_id) not in outputs:
+                         continue
+@@ -214,26 +291,64 @@ class GaussianPredictor(nn.Module):
+                     P = rearrange(T[:, :3, :][:, None, ...].repeat(1, self.cfg.model.gaussians_per_pixel, 1, 1),
+                                   'b n ... -> (b n) ...')
+                     pos = torch.matmul(P, pos_input_frame)
+-                
++
++                # Unified [B, C, H, W], where C is the number of channels for each feature
+                 point_clouds = {
+-                    "xyz": rearrange(pos[:, :3, :], "(b n) c l -> b (n l) c", n=self.cfg.model.gaussians_per_pixel),
+-                    "opacity": rearrange(outputs["gauss_opacity"], "(b n) c h w -> b (n h w) c", n=self.cfg.model.gaussians_per_pixel),
+-                    "scaling": rearrange(outputs["gauss_scaling"], "(b n) c h w -> b (n h w) c", n=self.cfg.model.gaussians_per_pixel),
+-                    "rotation": rearrange(outputs["gauss_rotation"], "(b n) c h w -> b (n h w) c", n=self.cfg.model.gaussians_per_pixel),
+-                    "features_dc": rearrange(outputs["gauss_features_dc"], "(b n) c h w -> b (n h w) 1 c", n=self.cfg.model.gaussians_per_pixel)
++                    "xyz": rearrange(pos[:, :3, :], "bn c (h w) -> bn c h w", h=H, w=W),
++                    "opacity": outputs["gauss_opacity"],
++                    "scaling": outputs["gauss_scaling"],
++                    "rotation": outputs["gauss_rotation"],
++                    "features_dc": outputs["gauss_features_dc"]
+                 }
++
+                 if cfg.model.max_sh_degree > 0:
+-                    point_clouds["features_rest"] = rearrange(outputs["gauss_features_rest"], "(b n) (sh c) h w -> b (n h w) sh c", c=3, n=self.cfg.model.gaussians_per_pixel)
++                    point_clouds["features_rest"] = outputs["gauss_features_rest"]
++                
++                if cfg.dataset.name in ["unified"]:
++                    # there might be padding so we need to crop the corresponding part of the point clouds
++                    # Note: H, W are the padded size, not the original size
++                    orig_h, orig_w = inputs[("orig_size", 0)][0]
++                    h, w = H, W
++                    x, y = (w - orig_w) // 2, (h - orig_h) // 2
++
++                    for k in point_clouds:
++                        point_clouds[k] = point_clouds[k][..., y:y+orig_h, x:x+orig_w]
++
++                for k in point_clouds:
++                    point_clouds[k] = rearrange(point_clouds[k], "(b n) c h w -> b (n h w) c", n=self.cfg.model.gaussians_per_pixel)
++                point_clouds['features_dc'] = point_clouds['features_dc'].unsqueeze(-2) 
++
++                if cfg.model.max_sh_degree > 0:
++                    point_clouds["features_rest"] = rearrange(point_clouds["features_rest"], "b nhw (sh c) -> b nhw sh c", c=3)
+ 
+                 rgbs = []
+                 depths = []
++                position_maps = []
++
++                    
++                # Get ground truth image
++                gt_image = inputs[('color', frame_id, 0)] # (1, 3, padded_H, padded_W)
++                if cfg.dataset.name in ["unified"]:
++                    orig_h, orig_w = inputs[("orig_size", 0)][0]
++                    h, w = H, W
++                    x, y = (w - orig_w) // 2, (h - orig_h) // 2
++                    gt_image = gt_image[..., y:y+orig_h, x:x+orig_w]
+ 
+                 for b in range(B):
+                     # get camera projection matrix
+                     if cfg.dataset.name in ["kitti", "nyuv2", "waymo"]:
+                         K_tgt = inputs[("K_tgt", 0)]
++                    elif cfg.dataset.name in ["unified"]:
++                        # H, W here are redefined to be the original size,
++                        # as we have already trimmed the padding in the previous step
++                        # we only rasterize the original content
++                        K_tgt = inputs[("orig_K_tgt", 0)]
++                        H, W = inputs[("orig_size", 0)][0]
+                     else:
+                         K_tgt = inputs[("K_tgt", frame_id)]
++                    
++                    
++                    # This extracts the focal lengths (fx, fy) from the camera intrinsic matrix K_tgt
+                     focals_pixels = torch.diag(K_tgt[b])[:2]
+                     fovY = focal2fov(focals_pixels[1].item(), H)
+                     fovX = focal2fov(focals_pixels[0].item(), W)
+@@ -254,7 +369,9 @@ class GaussianPredictor(nn.Module):
+ 
+                     pc = {k: v[b].contiguous().float() for k, v in point_clouds.items()}
+ 
+-                    out = render_predicted(
++                    # Render the position map first (3D positions)
++                    means = pc["xyz"]
++                    out_means = render_predicted(
+                         cfg,
+                         pc,
+                         world_view_transform,
+@@ -264,10 +381,392 @@ class GaussianPredictor(nn.Module):
+                         (fovX, fovY),
+                         (H, W),
+                         bg_color,
++                        cfg.model.max_sh_degree,
++                        override_color=means
++                    )
++                    position_map = out_means["render"].unsqueeze(0)  # Add batch dimension
++                    position_maps.append(position_map)
++
++
++                    # Get refined pose if enabled
++                    need_optimize = cfg.test.optimize_pose
++                    current_transform = world_view_transform
++                    has_mask = ('mask', frame_id, 0) in inputs
++
++                    mask = torch.ones_like(gt_image)
++                    if has_mask:
++                        mask = inputs[('mask', frame_id, 0)].to(gt_image.device)
++                        mask = mask.broadcast_to(gt_image.shape)
++
++                    initial_rgb = None
++                    if cfg.test.pose_feature_matching and frame_id != 0:
++                        # First render the initial image
++                        initial_out = render_predicted(
++                            cfg,
++                            pc,
++                            current_transform,
++                            full_proj_transform,
++                            proj_mtrx,
++                            camera_center,
++                            (fovX, fovY),
++                            (H, W),
++                            bg_color,
++                            cfg.model.max_sh_degree
++                        )
++                        initial_rgb = initial_out["render"].unsqueeze(0)  # Add batch dimension
++                        
++                        # Find 2D-2D correspondences with mask only if use_mask_for_pnp is True
++                        rendered_pts, gt_pts = self.find_2d_2d_correspondences(
++                            initial_rgb, 
++                            gt_image,
++                            matcher_type=self.cfg.test.matcher_type if hasattr(self.cfg.test, 'matcher_type') else "sift",
++                            mask=mask if self.cfg.test.use_mask_for_pnp else None
++                        )
++                        
++                        if rendered_pts is not None and gt_pts is not None:
++                            # Convert K tensor to numpy
++                            K_np = K_tgt[b].cpu().numpy()
++                            
++                            # Solve PnP to get refined camera pose and inlier indices
++                            refined_camtoworlds, inlier_indices = self.solve_pnp_for_camera_pose(
++                                rendered_pts, gt_pts, position_map, K_np, (H, W)
++                            )
++                            
++                            if hasattr(cfg, 'test') and hasattr(cfg.test, 'save_matches') and cfg.test.save_matches:
++                                match_dir = Path(cfg.test.match_dir) if hasattr(cfg, 'test') and hasattr(cfg.test, 'match_dir') else Path("matches")
++                                match_dir.mkdir(exist_ok=True, parents=True)
++
++                                real_frame_id = inputs[("frame_id", 0)][0].split("+")[-1]
++                                # print(f"real_frame_id: {real_frame_id}")
++                                
++                                # Just call the function directly instead of submitting to thread pool
++                                self._save_match_visualization(
++                                    (initial_rgb.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8),
++                                    (gt_image.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8),
++                                    rendered_pts,
++                                    gt_pts,
++                                    inlier_indices,
++                                    str(match_dir),
++                                    scene_name,
++                                    real_frame_id,
++                                    b
++                                )
++                            
++                            if refined_camtoworlds is None:
++                                print(f"PnP failed; falling back to dataset pose for frame {frame_id}.")
++                                # Explicit fallback to dataset pose
++                                refined_camtoworlds = outputs[('cam_T_cam', 0, frame_id)].squeeze(0) # w2c
++                                refined_camtoworlds = torch.linalg.inv(refined_camtoworlds) # c2w
++                                need_optimize = False
++
++                            pnp_output_c2w = refined_camtoworlds.to(device).float() # [4, 4]
++                            
++                            # Store PnP pose in outputs for logging
++                            if "pnp_pose_c2w" not in outputs:
++                                outputs["pnp_pose_c2w"] = torch.zeros(B, 4, 4, device=device)
++                            outputs["pnp_pose_c2w"][b] = pnp_output_c2w
++                            
++                            # current_transform for the renderer needs to be W2C.T
++                            # 1. Convert C2W from PnP to W2C: W2C = inv(C2W)
++                            pnp_output_w2c = torch.linalg.inv(pnp_output_c2w)
++                            # 2. Transpose W2C for the renderer's expected format
++                            current_transform = pnp_output_w2c.transpose(0, 1).float()
++                            
++                            # camera_center is the position of camera i in C0-space,
++                            # which is the translation part of the pnp_output_c2w matrix.
++                            camera_center = pnp_output_c2w[:3, 3].float()
++                            
++                            # full_proj_transform is (P @ W2C).T
++                            # current_transform is W2C.T, proj_mtrx is P.T
++                            # So, (W2C.T @ P.T) = (P @ W2C).T
++                            full_proj_transform = (current_transform @ proj_mtrx).float()
++
++                    # Render with PnP pose for visualization
++                    pnp_render_out = render_predicted(
++                        cfg,
++                        pc,
++                        current_transform,
++                        full_proj_transform,
++                        proj_mtrx,
++                        camera_center,
++                        (fovX, fovY),
++                        (H, W),
++                        bg_color,
++                        cfg.model.max_sh_degree
++                    )
++                    
++                    # Save pre/post-PnP renders as individual PNGs
++                    if getattr(cfg.test, 'pnp_render_debug', False) and initial_rgb is not None:
++                        pnp_dbg_dir = Path(cfg.test.match_dir) / "pnp_renders" if hasattr(cfg.test, 'match_dir') else Path("matches/pnp_renders")
++                        pnp_dbg_dir.mkdir(exist_ok=True, parents=True)
++                        real_frame_id = inputs[("frame_id", 0)][b].split("+")[-1]
++                        pre_np = (initial_rgb.squeeze(0).permute(1, 2, 0).clamp(0, 1).cpu().numpy() * 255).astype(np.uint8)
++                        post_np = (pnp_render_out["render"].permute(1, 2, 0).clamp(0, 1).detach().cpu().numpy() * 255).astype(np.uint8)
++                        cv2.imwrite(str(pnp_dbg_dir / f"pnp_pre_{scene_name}_f{real_frame_id}.png"), cv2.cvtColor(pre_np, cv2.COLOR_RGB2BGR))
++                        cv2.imwrite(str(pnp_dbg_dir / f"pnp_post_{scene_name}_f{real_frame_id}.png"), cv2.cvtColor(post_np, cv2.COLOR_RGB2BGR))
++                        print(f"[pnp_render_debug] saved pre/post for {scene_name} frame {real_frame_id}")
++
++                    # Save PnP render visualization (full debug grid)
++                    if os.getenv("DEBUG") == "1":
++                        pnp_dir = Path(cfg.test.match_dir) / "pnp_renders" if hasattr(cfg.test, 'match_dir') else Path("matches/pnp_renders")
++                        pnp_dir.mkdir(exist_ok=True, parents=True)
++
++                        real_frame_id = inputs[("frame_id", 0)][0].split("+")[-1]
++                        print(f"real_frame_id: {real_frame_id}")
++                        
++                        
++                        pnp_rendered = pnp_render_out["render"]
++                        pnp_rendered_np = (pnp_rendered.permute(1, 2, 0).detach().cpu().numpy() * 255).astype(np.uint8)
++                        gt_np = (gt_image.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
++                        
++                        if initial_rgb is not None:
++                            initial_rgb_np = (initial_rgb.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
++                        else:
++                            initial_rgb_np = np.ascontiguousarray(np.zeros_like(pnp_rendered_np))
++                            text = "No initial render found,"
++                            text2 = "using PnP render for initial"
++                            h, w = initial_rgb_np.shape[:2]
++                            font = cv2.FONT_HERSHEY_SIMPLEX
++                            font_scale = 0.7
++                            thickness = 2
++                            color = (255, 255, 255)
++                            
++                            # Get text size and center it
++                            (text_w, text_h), _ = cv2.getTextSize(text, font, font_scale, thickness)
++                            (text2_w, text2_h), _ = cv2.getTextSize(text2, font, font_scale, thickness)
++                            text_x = (w - text_w) // 2
++                            text_y = (h - text_h - text2_h) // 2
++                            text2_x = (w - text2_w) // 2
++                            text2_y = text_y + text_h + 10
++                            
++                            cv2.putText(initial_rgb_np, text, (text_x, text_y), font, font_scale, color, thickness)
++                            cv2.putText(initial_rgb_np, text2, (text2_x, text2_y), font, font_scale, color, thickness)
++                        
++                        # Get closest camera RGB from inputs (cached by dataset)
++                        closest_cam_rgb = inputs.get(("closest_cam_rgb", 0), None)
++                        if closest_cam_rgb is not None:
++                            closest_cam_rgb_np = (closest_cam_rgb.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
++
++                            orig_h, orig_w = initial_rgb_np.shape[:2]
++                            h, w = closest_cam_rgb_np.shape[:2]
++                            x, y = (w - orig_w) // 2, (h - orig_h) // 2
++                            closest_cam_rgb_np = closest_cam_rgb_np[y:y+orig_h, x:x+orig_w].copy() # crop to original size
++                        else:
++                            # Create blank image with text
++                            closest_cam_rgb_np = np.ascontiguousarray(np.zeros_like(pnp_rendered_np))
++                            text = "No closest cam found,"
++                            text2 = "using input camera for PnP"
++                            h, w = closest_cam_rgb_np.shape[:2]
++                            font = cv2.FONT_HERSHEY_SIMPLEX
++                            font_scale = 0.7
++                            thickness = 2
++                            color = (255, 255, 255)
++                            
++                            # Get text size and center it
++                            (text_w, text_h), _ = cv2.getTextSize(text, font, font_scale, thickness)
++                            (text2_w, text2_h), _ = cv2.getTextSize(text2, font, font_scale, thickness)
++                            text_x = (w - text_w) // 2
++                            text_y = (h - text_h - text2_h) // 2
++                            text2_x = (w - text2_w) // 2
++                            text2_y = text_y + text_h + 10
++                            
++                            cv2.putText(closest_cam_rgb_np, text, (text_x, text_y), font, font_scale, color, thickness)
++                            cv2.putText(closest_cam_rgb_np, text2, (text2_x, text2_y), font, font_scale, color, thickness)
++
++                        # Create labeled images for 2x2 grid
++                        def add_label(img, label, position='top'):
++                            img_labeled = img.copy()
++                            font = cv2.FONT_HERSHEY_SIMPLEX
++                            font_scale = 0.6
++                            thickness = 2
++                            color = (255, 255, 0)  # Cyan in BGR
++                            
++                            (text_w, text_h), baseline = cv2.getTextSize(label, font, font_scale, thickness)
++                            
++                            if position == 'top':
++                                # Add black background for text
++                                cv2.rectangle(img_labeled, (5, 5), (text_w + 10, text_h + baseline + 10), (0, 0, 0), -1)
++                                cv2.putText(img_labeled, label, (10, text_h + 10), font, font_scale, color, thickness)
++                            
++                            return img_labeled
++                        
++                        # Label each image
++                        gt_labeled = add_label(gt_np, "Ground Truth Test Frame")
++                        pnp_labeled = add_label(pnp_rendered_np, "(After) PnP Render (supposed to look like <---)")
++                        closest_labeled = add_label(closest_cam_rgb_np, f"Closest Cam RGB frame {closest_cam_id}")
++                        initial_labeled = add_label(initial_rgb_np, "Initial Render (from closest cam, supposed to look like <---)")
++                        
++                        # Create 2x2 grid: [gt | pnp_render]
++                        #                  [initial | closest]
++                        top_row = np.concatenate([gt_labeled, pnp_labeled], axis=1)
++                        bottom_row = np.concatenate([closest_labeled, initial_labeled], axis=1)
++                        grid = np.concatenate([top_row, bottom_row], axis=0)
++                        
++                        cv2.imwrite(str(pnp_dir / f"{scene_name}_frame{real_frame_id}_b{b}_comparison.png"), 
++                                   cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
++                    
++                    # Cache the Flash3D estimated pose
++                    frame_id_str = inputs[("frame_id", 0)][b]
++                    parts = frame_id_str.split("+")
++                    scene_name = parts[1]
++                    current_cam_id = int(parts[3])
++
++                    cache_key = (scene_name, current_cam_id)
++                    self._flash3d_pose_cache[cache_key] = current_transform.transpose(0, 1).clone().detach()
++                    logging.info(f"Cached Flash3D estimated pose for camera {current_cam_id}")
++
++
++                    
++                    # After PnP refinement, further test time optimization
++                    if need_optimize:
++                        with torch.set_grad_enabled(True):
++                            # Initialize TensorBoard writer if not exists
++                            if not hasattr(self, 'writer'):
++                                from torch.utils.tensorboard import \
++                                    SummaryWriter
++                                self.writer = SummaryWriter(log_dir='runs/pose_optimization')
++                            
++                            # Initialize rotation and translation deltas as parameters
++                            cam_rot_delta = nn.Parameter(torch.zeros([1, 3], requires_grad=True, device=device))
++                            cam_trans_delta = nn.Parameter(torch.zeros([1, 3], requires_grad=True, device=device))
++                            
++                            # Set up optimizer
++                            pose_optimizer = torch.optim.Adam(
++                                [cam_rot_delta, cam_trans_delta],
++                                lr=getattr(cfg.test, 'tto_lr', 5e-3),
++                                weight_decay=1e-4,
++                            )
++                            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
++                                pose_optimizer,
++                                T_max=cfg.test.pose_align_steps,
++                                eta_min=1e-4,
++                            )
++                            
++                            # Track best pose based on MSE loss
++                            best_mse_loss = float('inf')
++                            best_pose_transform = current_transform.clone()
++                            best_camera_center = camera_center.clone()
++                            best_full_proj_transform = full_proj_transform.clone()
++                            
++                            # Optimization loop
++                            for i in range(cfg.test.pose_align_steps):
++                                pose_optimizer.zero_grad()
++                                
++                                # Render with current parameters
++                                out = render_predicted(
++                                    cfg,
++                                    pc,
++                                    current_transform,
++                                    full_proj_transform,
++                                    proj_mtrx,
++                                    camera_center,
++                                    (fovX, fovY),
++                                    (H, W),
++                                    bg_color,
++                                    cfg.model.max_sh_degree,
++                                    cam_rot_delta=cam_rot_delta,
++                                    cam_trans_delta=cam_trans_delta
++                                )
++                                
++                                # Compute loss (masked or unmasked based on config)
++                                rendered = out["render"].unsqueeze(0)
++                                
++                                # Use mask if both flag is set and mask is available, otherwise use full ones
++                                if self.cfg.test.is_pose_opt_masked and has_mask:
++                                    optimization_mask = mask
++                                else:
++                                    optimization_mask = torch.ones_like(gt_image)
++                                
++                                # Masked L1 loss (canonical TTO standard)
++                                l1_loss = (torch.nn.functional.l1_loss(rendered, gt_image, reduction='none') * optimization_mask).sum() / optimization_mask.sum().clamp(min=1)
++                                
++                                # Track best pose based on MSE loss
++                                current_mse_loss = l1_loss.item()
++                                if current_mse_loss < best_mse_loss:
++                                    best_mse_loss = current_mse_loss
++                                    best_pose_transform = current_transform.clone()
++                                    best_camera_center = camera_center.clone()
++                                    best_full_proj_transform = full_proj_transform.clone()
++                                
++                                self.writer.add_scalar('Loss/L1', l1_loss.item(), i)
++                                self.writer.add_scalar('Loss/BestMSE', best_mse_loss, i)
++                                
++                                lpips_weight = 0
++                                if lpips_weight > 0:
++                                    # Feed masked images to LPIPS
++                                    rendered_masked = rendered * optimization_mask
++                                    gt_masked = gt_image * optimization_mask
++                                    # Get spatial LPIPS output
++                                    lpips_spatial = self.spatial_lpips(rendered_masked, gt_masked, normalize=True)
++                                    
++                                    # Mask out the LPIPS spatial output
++                                    lpips_value = (lpips_spatial * optimization_mask).sum() / optimization_mask.sum()
++                                    
++                                    loss = l1_loss + lpips_weight * lpips_value
++                                    self.writer.add_scalar('Loss/LPIPS', lpips_value.item(), i)
++                                else:
++                                    loss = l1_loss
++                                
++                                # Log mask coverage if available
++                                if has_mask:
++                                    mask_coverage = mask.sum() / mask.numel()
++                                    self.writer.add_scalar('Mask/Coverage', mask_coverage.item(), i)
++                                
++                                # Check for NaN/Inf in loss
++                                if torch.isnan(loss) or torch.isinf(loss):
++                                    print(f"Warning: NaN/Inf loss detected at step {i}")
++                                
++                                # Backward and optimize
++                                loss.backward()
++                                pose_optimizer.step()
++                                scheduler.step()
++                                
++                                # Log parameter values and learning rates
++                                self.writer.add_scalar('Params/Rotation', torch.norm(cam_rot_delta).item(), i)
++                                self.writer.add_scalar('Params/Translation', torch.norm(cam_trans_delta).item(), i)
++                                self.writer.add_scalar('LR/Pose', pose_optimizer.param_groups[0]['lr'], i)
++                                
++                                # Update pose using SE3 exponential map
++                                with torch.no_grad():
++                                    new_w2c = update_pose(
++                                        cam_trans_delta=cam_trans_delta,
++                                        cam_rot_delta=cam_rot_delta, 
++                                        extrinsics=current_transform.unsqueeze(0)
++                                    )
++                                    
++                                    # Extract updated rotation and translation
++                                    current_transform = new_w2c.squeeze(0)
++                                    
++                                    # Reset deltas after update
++                                    cam_rot_delta.data.fill_(0)
++                                    cam_trans_delta.data.fill_(0)
++                                    
++                                    # Update camera center and projection transform
++                                    camera_center = current_transform[:3, 3].float()
++                                    full_proj_transform = (current_transform @ proj_mtrx).float()
++                                
++                            # Close TensorBoard writer
++                            self.writer.close()
++                            
++                            # Use the best pose instead of final iteration
++                            current_transform = best_pose_transform
++                            camera_center = best_camera_center
++                            full_proj_transform = best_full_proj_transform
++                    
++                    # Render with the current transform (original or refined with best MSE)
++                    out = render_predicted(
++                        cfg,
++                        pc,
++                        current_transform,
++                        full_proj_transform,
++                        proj_mtrx,
++                        camera_center,
++                        (fovX, fovY),
++                        (H, W),
++                        bg_color,
+                         cfg.model.max_sh_degree
+                     )
+-                    rgb = out["render"]
+-                    rgbs.append(rgb)
++                    rgbs.append(out["render"])
+                     if "depth" in out:
+                         depths.append(out["depth"])
+                 
+@@ -277,9 +776,27 @@ class GaussianPredictor(nn.Module):
+                 if "depth" in out:
+                     depths = torch.stack(depths, dim=0)
+                     outputs[("depth_gauss", frame_id, scale)] = depths
++                
++
+     
++    def checkpoint_dirs(self) -> list:
++        """Return candidate checkpoint directories in priority order."""
++        workspace_dir = Path(__file__).parent.parent
++        candidates = [
++            workspace_dir / "checkpoints",
++            workspace_dir / "exp" / "checkpoints",
++        ]
++        if os.getenv("SLURM_TMPDIR") is not None:
++            candidates.insert(0, Path(os.getenv("SLURM_TMPDIR")) / "checkpoints")
++        if os.getenv("FLASH3D_CKPT_DIR") is not None:
++            candidates.insert(0, Path(os.getenv("FLASH3D_CKPT_DIR")))
++        return candidates
++
+     def checkpoint_dir(self):
+-        return Path("checkpoints")
++        for d in self.checkpoint_dirs():
++            if d.exists() and any(d.glob("model_*.pth")):
++                return d
++        return self.checkpoint_dirs()[0]
+ 
+     def save_model(self, optimiser, step, ema=None):
+         """save model weights to disk"""
+@@ -325,3 +842,312 @@ class GaussianPredictor(nn.Module):
+         if optimiser is not None:
+             optimiser.load_state_dict(state_dict["optimiser"])
+             self.step = state_dict["step"]
++    
++    def find_2d_2d_correspondences(self, rendered_image, gt_image, matcher_type="sift", mask=None):
++        """
++        Find 2D-2D correspondences between rendered image and ground truth.
++
++        Always returns a tuple of two items: (rendered_pts, gt_pts).
++        When correspondences cannot be established, it returns (None, None)
++        so that the caller can safely fall back to the dataset pose.
++        """
++        # Convert images from torch tensors to numpy arrays for OpenCV
++        rendered_np = (rendered_image.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
++        gt_np = (gt_image.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
++
++        if matcher_type == "sift":
++            # Convert to grayscale for SIFT
++            rendered_gray = cv2.cvtColor(rendered_np, cv2.COLOR_RGB2GRAY)
++            gt_gray = cv2.cvtColor(gt_np, cv2.COLOR_RGB2GRAY)
++
++            # Get SIFT parameters from config
++            sift_params = self.cfg.test.sift
++            sift = cv2.SIFT_create(
++                nfeatures=sift_params.nfeatures,
++                contrastThreshold=sift_params.contrast_threshold,
++                edgeThreshold=sift_params.edge_threshold,
++                sigma=sift_params.sigma
++            )
++
++            # Find keypoints and descriptors
++            kp1, des1 = sift.detectAndCompute(rendered_gray, None)
++            kp2, des2 = sift.detectAndCompute(gt_gray, None)
++
++            if des1 is None or des2 is None or len(kp1) < self.cfg.test.pnp_min_inliers or len(kp2) < self.cfg.test.pnp_min_inliers:
++                print("Not enough keypoints found, skipping SIFT matching")
++                return None, None
++
++            # Match descriptors using FLANN
++            FLANN_INDEX_KDTREE = 1
++            index_params = dict(algorithm=FLANN_INDEX_KDTREE, trees=5)
++            search_params = dict(checks=50)
++            flann = cv2.FlannBasedMatcher(index_params, search_params)
++            matches = flann.knnMatch(des1, des2, k=2)
++
++            # Apply Lowe's ratio test to filter good matches
++            good_matches = []
++            for m, n in matches:
++                if m.distance < sift_params.ratio_threshold * n.distance:
++                    good_matches.append(m)
++
++            if len(good_matches) < self.cfg.test.pnp_min_inliers:
++                print(f"Not enough good matches ({len(good_matches)}), skipping PnP")
++                return None, None
++
++            rendered_pts = np.float32([kp1[m.queryIdx].pt for m in good_matches])
++            gt_pts = np.float32([kp2[m.trainIdx].pt for m in good_matches])
++
++        elif matcher_type == "loftr":
++            try:
++                import torch
++                from kornia.feature import LoFTR
++            except ImportError:
++                print("kornia not installed. Please install with: pip install kornia")
++                return None, None
++
++            # Convert to grayscale and normalize to [0, 1]
++            rendered_gray = cv2.cvtColor(rendered_np, cv2.COLOR_RGB2GRAY)[None, None] / 255.0
++            gt_gray = cv2.cvtColor(gt_np, cv2.COLOR_RGB2GRAY)[None, None] / 255.0
++            
++            rendered_tensor = torch.from_numpy(rendered_gray).float().to(rendered_image.device)
++            gt_tensor = torch.from_numpy(gt_gray).float().to(gt_image.device)
++
++            # Initialize LoFTR with config parameters
++            matcher = LoFTR(pretrained=self.cfg.test.loftr.pretrained)
++            matcher = matcher.to(rendered_image.device)
++
++            with torch.no_grad():
++                matches = matcher({'image0': rendered_tensor, 'image1': gt_tensor})
++
++            mkpts0 = matches['keypoints0'].cpu().numpy()
++            mkpts1 = matches['keypoints1'].cpu().numpy()
++            mconf = matches['confidence'].cpu().numpy()
++
++            good_matches = mconf > self.cfg.test.loftr.confidence_threshold
++
++            if np.sum(good_matches) < self.cfg.test.pnp_min_inliers:
++                print(f"Not enough good matches ({np.sum(good_matches)}), skipping PnP")
++                return None, None
++
++            rendered_pts = mkpts0[good_matches]
++            gt_pts = mkpts1[good_matches]
++
++        elif matcher_type == "lightglue":
++            global TORCH_COMPILED
++            import torch
++            from lightglue import DISK, LightGlue, SuperPoint
++            from lightglue.utils import rbd
++
++            # Initialize SuperPoint extractor and LightGlue matcher
++            extractor_dict = {
++                'disk': DISK,
++                'superpoint': SuperPoint
++            }
++            feature = self.cfg.test.lightglue.feature.lower()
++
++            extractor = extractor_dict[feature](max_num_keypoints=self.cfg.test.lightglue.max_keypoints).eval().to(rendered_image.device)
++            matcher = LightGlue(features=feature, **self.cfg.test.lightglue).eval().to(rendered_image.device)
++            if not TORCH_COMPILED:
++                matcher.compile(mode='reduce-overhead')
++                torch.set_float32_matmul_precision('high')
++                print("Compiled LightGlue")
++                TORCH_COMPILED = 1
++
++            # Extract features
++            with torch.no_grad():
++                feats0 = extractor.extract(rendered_image)
++                feats1 = extractor.extract(gt_image)
++                
++                # Match features
++                matches01 = matcher({'image0': feats0, 'image1': feats1})
++                
++                # Remove batch dimension
++                feats0, feats1, matches01 = [rbd(x) for x in [feats0, feats1, matches01]]
++            
++            # Get matches and filter by confidence if needed
++            matches = matches01['matches']  # indices with shape (K,2)
++            if 'scores' in matches01:
++                scores = matches01['scores']
++                good = scores > 0
++                matches = matches[good]
++            
++            # Get corresponding keypoints
++            if len(matches) > 0:
++                rendered_pts = feats0['keypoints'][matches[:, 0]].cpu().numpy()
++                gt_pts = feats1['keypoints'][matches[:, 1]].cpu().numpy()
++            else:
++                rendered_pts = np.zeros((0, 2))
++                gt_pts = np.zeros((0, 2))
++
++            if len(matches) < self.cfg.test.pnp_min_inliers:
++                print(f"Not enough good matches ({len(matches)}), skipping PnP")
++                return None, None
++            
++
++        else:
++            raise ValueError(f"Unknown matcher type: {matcher_type}")
++
++        # Filter points using covisible mask if provided
++        if mask is not None:
++            mask_np = mask.squeeze()[0, :, :].cpu().numpy()  # Assuming mask shape is [1,1,H,W]
++            H, W = mask_np.shape
++            valid_pts = [
++                i for i, (x, y) in enumerate(gt_pts)
++                if (0 <= int(round(x)) < W and 
++                    0 <= int(round(y)) < H and 
++                    mask_np[int(round(y)), int(round(x))])
++            ]
++            
++            if len(valid_pts) < self.cfg.test.pnp_min_inliers:
++                print(f"Not enough points in mask ({len(valid_pts)}), skipping PnP")
++                return None, None
++
++            rendered_pts = rendered_pts[valid_pts]
++            gt_pts = gt_pts[valid_pts]
++
++        # Return rendered points and GT points
++        return rendered_pts, gt_pts
++
++    def solve_pnp_for_camera_pose(self, rendered_pts, gt_pts, position_map, K_np, img_size):
++        """
++        Solve PnP to get camera pose from 3D-2D correspondences.
++
++        Args:
++            rendered_pts: 2D points in rendered image
++            gt_pts: Corresponding 2D points in ground truth image
++            position_map: 3D positions corresponding to each pixel in rendered image
++            K_np: Camera intrinsic matrix as numpy array
++            img_size: (height, width) of the image
++        Returns camera pose and inlier indices.
++        """
++        height, width = img_size
++
++        # Extract 3D points corresponding to the rendered keypoints
++        points_3d = []
++        points_2d = []
++        valid_indices = []  # Track which matches are valid for visualization
++
++        for i, ((x_rend, y_rend), (x_gt, y_gt)) in enumerate(zip(rendered_pts, gt_pts)):
++            # Convert to integer pixel coordinates
++            x_int, y_int = int(round(x_rend)), int(round(y_rend))
++
++            # Ensure coordinates are within image bounds
++            if 0 <= x_int < width and 0 <= y_int < height:
++                # Get the 3D position at this pixel
++                pos = position_map[0, :, y_int, x_int].cpu().numpy()
++
++                # Check if it's a valid position (not background)
++                if not np.all(pos == 0):
++                    points_3d.append(pos)
++                    points_2d.append([x_gt, y_gt])
++                    valid_indices.append(i)  # Store the index of valid match
++
++        if len(points_3d) < 6:
++            print(f"Not enough 3D-2D correspondences ({len(points_3d)}), skipping PnP")
++            return None, None
++
++        points_3d = np.array(points_3d, dtype=np.float32)
++        points_2d = np.array(points_2d, dtype=np.float32)
++
++        # Solve PnP with RANSAC
++        success, rvec, tvec, inliers = cv2.solvePnPRansac(
++            points_3d, 
++            points_2d, 
++            K_np, 
++            None,
++            confidence=self.cfg.test.pnp_ransac_confidence,
++            reprojectionError=self.cfg.test.pnp_ransac_threshold,
++            iterationsCount=self.cfg.test.pnp_ransac_iterations
++        )
++
++        if not success or inliers is None or len(inliers) < 6:
++            print(f"PnP failed or too few inliers ({0 if inliers is None else len(inliers)})")
++            return None, None
++
++        # Convert inlier indices back to original correspondence indices
++        inlier_original_indices = [valid_indices[idx[0]] for idx in inliers]
++
++        # Convert rotation vector to rotation matrix
++        R, _ = cv2.Rodrigues(rvec)
++
++        # Use the rotation matrix directly without conversion
++        t = -R.T @ tvec  # Camera center in world coordinates
++        R = R.T  # Transpose R to get world-to-camera to camera-to-world
++
++        # Construct camera-to-world transformation matrix
++        camtoworld = np.eye(4)
++        camtoworld[:3, :3] = R
++        camtoworld[:3, 3] = t.reshape(3)
++
++        # Log final PnP result
++        print(f"PnP solved: {len(inliers) if inliers is not None else 0} inliers in {len(rendered_pts)} total matches ({len(inliers) / len(rendered_pts) * 100:.1f}%), pose: t={camtoworld[:3, 3]}")
++
++        return torch.from_numpy(camtoworld).float(), inlier_original_indices
++
++    def _save_match_visualization(self, rendered_np, gt_np, rendered_pts, gt_pts, inlier_indices, match_dir, scene_name, frame_id, b, scale=4):
++        """Process match visualization"""
++        # Create visualization
++        H, W = rendered_np.shape[:2]
++        match_img = np.zeros((H*scale, W*2*scale, 3), dtype=np.uint8)
++        
++        # Resize input images
++        rendered_resized = cv2.resize(rendered_np, (W*scale, H*scale))
++        gt_resized = cv2.resize(gt_np, (W*scale, H*scale))
++        
++        # Place the resized images
++        match_img[:, :W*scale] = cv2.cvtColor(rendered_resized, cv2.COLOR_BGR2RGB)
++        match_img[:, W*scale:] = cv2.cvtColor(gt_resized, cv2.COLOR_BGR2RGB)
++        
++        # Draw all matches, color-coding inliers (green) and outliers (red)
++        inlier_set = set(inlier_indices) if inlier_indices is not None else set()
++        num_matches = min(len(rendered_pts), len(gt_pts))
++        for idx in range(num_matches):
++            # Scale point coordinates
++            x1, y1 = rendered_pts[idx] * scale
++            x2, y2 = gt_pts[idx] * scale
++
++            color = (0, 255, 0) if idx in inlier_set else (0, 0, 255)  # BGR
++
++            # Keep circle and line size the same as before
++            cv2.circle(match_img, (int(round(x1)), int(round(y1))), 6, color, -1)
++            cv2.circle(match_img, (int(round(x2)) + W*scale, int(round(y2))), 6, color, -1)
++            cv2.line(
++                match_img,
++                (int(round(x1)), int(round(y1))),
++                (int(round(x2)) + W*scale, int(round(y2))),
++                color,
++                4,
++            )
++        
++        cv2.imwrite(f"{match_dir}/match_{scene_name}_{frame_id}_{b}_valid.jpg", match_img)
++
++    def __del__(self):
++        """No thread pool cleanup needed"""
++        pass
++
++def masked_l1_loss(pred, target, mask):
++    """
++    Computes L1 loss on masked regions.
++    
++    Args:
++        pred: Prediction tensor
++        target: Target tensor
++        mask: Binary mask (1 for valid regions, 0 for regions to ignore)
++    
++    Returns:
++        Masked L1 loss (mean over valid regions only)
++    """
++    loss = torch.abs(pred - target) * mask
++    return loss.sum() / (mask.sum() + 1e-8)
++
++def masked_l2_loss(pred, target, mask):
++    """
++    Computes L2 loss on masked regions.
++    
++    Args:
++        pred: Prediction tensor
++        target: Target tensor
++        mask: Binary mask (1 for valid regions, 0 for regions to ignore)
++    """
++    loss = torch.pow(pred - target, 2) * mask
++    return loss.sum() / (mask.sum() + 1e-8)
+\ No newline at end of file

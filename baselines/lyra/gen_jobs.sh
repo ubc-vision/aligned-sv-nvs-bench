@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Write one SLURM array script for the Lyra baseline.
+#
+#   --stage sdg      stages 1 to 3 in the container, one task per (dataset, scene):
+#                    run_sdg.sh -> <sdg-root>/<dataset>/<scene>/. Needs an ~80 GB GPU (H100).
+#   --stage render   stages 4 and 5 in the conda env, one task per (cell, dataset, scene):
+#                    run_scene.py -> <results>/<cell>/<dataset>/<scene>/{gt,renders,mask}/.
+#                    Any 24 GB GPU.
+#
+#   bash baselines/lyra/gen_jobs.sh --stage sdg --sif lyra.sif [common flags]
+#   bash baselines/lyra/gen_jobs.sh --stage render --env PREFIX [--cell CELL ...] [common flags]
+#   common: [--dataset D ...] [--scene S] [--data-root DIR] [--sdg-root DIR] [--results DIR]
+#           [--partition P] [--gres G] [--account A] [--time T] [--output FILE]
+#           [--prelude CMD]   a shell line run before each task, e.g. 'module load apptainer'
+#
+# Cells (paper Table 1, native resolution):
+#   masked_pnp_tto_native   "Our eval. protocol"     score with --use_eval_mask
+#   unmasked_tto_native     "Test-time optim. only"  score without --use_eval_mask
+#
+# Logs -> <sdg-root or results>/_logs/. Submit the printed script with sbatch; nothing is
+# scored here (see README.md).
+set -euo pipefail
+
+NAME=lyra
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+
+STAGE=""
+SIF=""
+ENV_PREFIX=""
+CELLS=(masked_pnp_tto_native unmasked_tto_native)
+DATASETS=(re10k re10k-viewcrafter tnt-viewcrafter dl3dv10 dtu)
+SCENE=""
+DATA_ROOT="$REPO_ROOT/assets/data/canonical"
+SDG_ROOT="$REPO_ROOT/results/baselines/$NAME/_sdg"
+RESULTS="$REPO_ROOT/results/baselines/$NAME"
+PARTITION=""
+GRES=gpu:1
+ACCOUNT=""
+TIME=""
+OUTPUT=""
+PRELUDE=""
+
+list() { local -n arr=$1; shift; arr=(); while [[ $# -gt 0 && "$1" != --* ]]; do arr+=("$1"); shift; done; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --stage) STAGE="$2"; shift 2 ;;
+    --sif) SIF="$2"; shift 2 ;;
+    --env) ENV_PREFIX="$2"; shift 2 ;;
+    --cell) shift; list CELLS "$@"; shift ${#CELLS[@]} ;;
+    --dataset) shift; list DATASETS "$@"; shift ${#DATASETS[@]} ;;
+    --scene) SCENE="$2"; shift 2 ;;
+    --data-root) DATA_ROOT="$2"; shift 2 ;;
+    --sdg-root) SDG_ROOT="$2"; shift 2 ;;
+    --results) RESULTS="$2"; shift 2 ;;
+    --partition) PARTITION="$2"; shift 2 ;;
+    --gres) GRES="$2"; shift 2 ;;
+    --account) ACCOUNT="$2"; shift 2 ;;
+    --time) TIME="$2"; shift 2 ;;
+    --output) OUTPUT="$2"; shift 2 ;;
+    --prelude) PRELUDE="$2"; shift 2 ;;
+    *) echo "unknown arg $1" >&2; exit 1 ;;
+  esac
+done
+DATA_ROOT="$(cd "$DATA_ROOT" && pwd)"
+mkdir -p "$SDG_ROOT"
+SDG_ROOT="$(cd "$SDG_ROOT" && pwd)"
+
+cell_flags() {
+  case "$1" in
+    masked_pnp_tto_native) echo "--mask masked --pose pnp_tto" ;;
+    unmasked_tto_native)   echo "--mask unmasked --pose tto" ;;
+    *) echo "unknown cell $1" >&2; return 1 ;;
+  esac
+}
+
+scenes() {  # dataset -> scene names from assets/splits, filtered by --scene
+  for split_json in "$REPO_ROOT/assets/splits/$1"/*.json; do
+    local s; s="$(basename "$split_json" .json)"
+    [[ -n "$SCENE" && "$s" != "$SCENE" ]] && continue
+    echo "$s"
+  done
+}
+
+CMDS=()
+case "$STAGE" in
+  sdg)
+    [[ -n "$SIF" ]] || { echo "--sif lyra.sif is required for --stage sdg" >&2; exit 1; }
+    SIF="$(realpath "$SIF")"
+    LOGS="$SDG_ROOT/_logs"; TIME="${TIME:-2:00:00}"; MEM=64G; CPUS=8
+    for dataset in "${DATASETS[@]}"; do
+      for scene in $(scenes "$dataset"); do
+        CMDS+=("bash run_sdg.sh --sif \"$SIF\" --dataset $dataset --scene $scene \
+--data-root \"$DATA_ROOT\" --out \"$SDG_ROOT\"")
+      done
+    done ;;
+  render)
+    [[ -n "$ENV_PREFIX" ]] || { echo "--env PREFIX is required for --stage render (see env/setup_env.sh)" >&2; exit 1; }
+    ENV_PREFIX="$(cd "$ENV_PREFIX" && pwd)"
+    mkdir -p "$RESULTS"; RESULTS="$(cd "$RESULTS" && pwd)"
+    LOGS="$RESULTS/_logs"; TIME="${TIME:-1:00:00}"; MEM=32G; CPUS=4
+    for cell in "${CELLS[@]}"; do
+      flags="$(cell_flags "$cell")"
+      for dataset in "${DATASETS[@]}"; do
+        for scene in $(scenes "$dataset"); do
+          CMDS+=("\"$ENV_PREFIX/bin/python\" run_scene.py --dataset $dataset --scene $scene \
+--data-root \"$DATA_ROOT\" --sdg-dir \"$SDG_ROOT/$dataset/$scene\" \
+--output-dir \"$RESULTS/$cell/$dataset\" $flags")
+        done
+      done
+    done ;;
+  *) echo "--stage sdg|render is required" >&2; exit 1 ;;
+esac
+[[ ${#CMDS[@]} -gt 0 ]] || { echo "no scene matched" >&2; exit 1; }
+mkdir -p "$LOGS"
+OUTPUT="${OUTPUT:-$REPO_ROOT/run_baseline_${NAME}_$STAGE.sh}"
+
+{
+  echo "#!/usr/bin/env bash"
+  echo "#SBATCH --job-name=${NAME}_$STAGE"
+  [[ -n "$PARTITION" ]] && echo "#SBATCH --partition=$PARTITION"
+  [[ -n "$ACCOUNT" ]] && echo "#SBATCH --account=$ACCOUNT"
+  echo "#SBATCH --time=$TIME"
+  echo "#SBATCH --cpus-per-task=$CPUS"
+  echo "#SBATCH --mem=$MEM"
+  echo "#SBATCH --gres=$GRES"
+  echo "#SBATCH --array=0-$((${#CMDS[@]} - 1))"
+  echo "#SBATCH --output=$LOGS/%x_%A_%a.log"
+  echo "# Generated by baselines/$NAME/gen_jobs.sh --stage $STAGE: ${#CMDS[@]} tasks"
+  echo "set -euo pipefail"
+  echo "export TORCH_HOME=\"$REPO_ROOT/assets/pretrained/torch_hub\""
+  echo "export PYTHONUNBUFFERED=1"
+  [[ -n "$PRELUDE" ]] && echo "$PRELUDE"
+  echo "cd \"$HERE\""
+  echo "CMDS=("
+  for c in "${CMDS[@]}"; do printf "  '%s'\n" "$c"; done
+  echo ")"
+  echo 'echo "[task ${SLURM_ARRAY_TASK_ID}] $(date) on ${SLURMD_NODENAME}: ${CMDS[$SLURM_ARRAY_TASK_ID]}"'
+  echo 'eval "${CMDS[$SLURM_ARRAY_TASK_ID]}"'
+  echo 'echo "[task ${SLURM_ARRAY_TASK_ID}] $(date) done"'
+} > "$OUTPUT"
+echo "wrote $OUTPUT (${#CMDS[@]} tasks); submit with: sbatch $OUTPUT"

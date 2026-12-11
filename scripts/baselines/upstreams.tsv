@@ -1,0 +1,17 @@
+# Upstream code for each baseline, pinned to the commit used for the paper.
+# Read by scripts/baselines/clone_upstreams.sh. Tab-separated; lines starting with # are skipped.
+# Columns: name, repo, sha, dir (under baselines/<name>/upstream/), license, how the sha was determined.
+# Nothing here is vendored: the script clones each repo at its sha.
+# CogNVS is excluded from the paper's comparison and is not shipped, so it has no row.
+# Gaussian rasterizers that several baselines build into their env are pinned in rasterizers.tsv.
+#name	repo	sha	dir	license	provenance
+anysplat	https://github.com/InternRobotics/AnySplat	5f5e208a7dd57d52e43ea0d553a95eab526e8775	AnySplat	MIT	HEAD of the clone used for the paper; no local changes
+depthsplat	https://github.com/cvg/depthsplat	1f5e5486f005e5b9975cca5cbed3d61acf465707	depthsplat	MIT	content match: the unmodified clone our port started from equals this tree except 9 locally edited files
+flash3d	https://github.com/eldar/flash3d	e5b8f3aabad70eea40cb986675fdf300cd29046f	flash3d	none (no LICENSE upstream)	merge-base of our working fork with upstream main
+lvsm	https://github.com/Haian-Jin/LVSM	ef1dff35484e7be6e66ad6c86089d1b3e9470af8	LVSM	CC BY-NC-SA 4.0	content match: best and only consistent tree (same tree as cda96b9); 12 of 23 files locally edited
+lyra	https://github.com/nv-tlabs/lyra	87f79a52b81b366d1d4aa3a526aa12e54207c998	lyra	Apache-2.0 (code)	upstream HEAD on the clone date; Lyra-1/ equals ours except the 2 files our patches/ edit
+mvsplat	https://github.com/donydchen/mvsplat	01f9a28edb5eb68416e7e63b01f8d90c3bdfbf01	mvsplat	MIT	content match: unique best tree; 5 of 138 files locally edited
+noposplat	https://github.com/cvg/NoPoSplat	a427bd7074eaccf5286b79c7cae7dc85642afa17	NoPoSplat	MIT	merge-base of our working fork with upstream main
+pf3plat	https://github.com/cvlab-kaist/PF3plat	ec4d1b294a3b9d54ed2123019214eed736858660	PF3plat	MIT	HEAD of the clone used for the paper; only tracked .pyc/.DS_Store changed
+sharp	https://github.com/apple/ml-sharp	1eaa046834b81852261262b41b0919f5c1efdd2e	ml-sharp	Apple sample-code license (code); Apple ML research model license (weights)	HEAD of the clone used for the paper; no local changes
+viewcrafter	https://github.com/Drexubery/ViewCrafter	01672dcb3efda1f39b7ea1fc5d6da100a4b14c26	ViewCrafter	Apache-2.0	content match: unique best tree for the first commit of our working fork

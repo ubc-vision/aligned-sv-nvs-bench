@@ -1,0 +1,300 @@
+diff --git a/cuda_rasterizer/backward.cu b/cuda_rasterizer/backward.cu
+index 777bf3b..0e183b4 100644
+--- a/cuda_rasterizer/backward.cu
++++ b/cuda_rasterizer/backward.cu
+@@ -157,6 +157,7 @@ __global__ void computeCov2DCUDA(int P,
+ 	const float* dL_dconics,
+ 	float3* dL_dmeans,
+ 	float* dL_dcov,
++	const float low_pass,
+ 	float *dL_dtau)
+ {
+ 	auto idx = cg::this_grid().thread_rank();
+@@ -201,9 +202,9 @@ __global__ void computeCov2DCUDA(int P,
+ 	glm::mat3 cov2D = glm::transpose(T) * glm::transpose(Vrk) * T;
+ 
+ 	// Use helper variables for 2D covariance entries. More compact.
+-	float a = cov2D[0][0] += 0.3f;
++	float a = cov2D[0][0] += low_pass;
+ 	float b = cov2D[0][1];
+-	float c = cov2D[1][1] += 0.3f;
++	float c = cov2D[1][1] += low_pass;
+ 
+ 	float denom = a * c - b * b;
+ 	float dL_da = 0, dL_db = 0, dL_dc = 0;
+@@ -811,6 +812,7 @@ void BACKWARD::preprocess(
+ 	float* dL_dsh,
+ 	glm::vec3* dL_dscale,
+ 	glm::vec4* dL_drot,
++	const float low_pass,
+ 	float* dL_dtau)
+ {
+ 	// Propagate gradients for the path of 2D conic matrix computation. 
+@@ -830,6 +832,7 @@ void BACKWARD::preprocess(
+ 		dL_dconic,
+ 		(float3*)dL_dmean3D,
+ 		dL_dcov3D,
++		low_pass,
+ 		dL_dtau);
+ 
+ 	// Propagate gradients for remaining steps: finish 3D mean gradients,
+diff --git a/cuda_rasterizer/backward.h b/cuda_rasterizer/backward.h
+index 3eb09ec..0ac5e0e 100644
+--- a/cuda_rasterizer/backward.h
++++ b/cuda_rasterizer/backward.h
+@@ -65,6 +65,7 @@ namespace BACKWARD
+ 		float* dL_dsh,
+ 		glm::vec3* dL_dscale,
+ 		glm::vec4* dL_drot,
++		const float low_pass,
+ 		float* dL_dtau);
+ }
+ 
+diff --git a/cuda_rasterizer/forward.cu b/cuda_rasterizer/forward.cu
+index 8dcf728..d5dd977 100644
+--- a/cuda_rasterizer/forward.cu
++++ b/cuda_rasterizer/forward.cu
+@@ -73,7 +73,7 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const
+ }
+ 
+ // Forward version of 2D covariance matrix computation
+-__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix)
++__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix, float low_pass)
+ {
+ 	// The following models the steps outlined by equations 29
+ 	// and 31 in "EWA Splatting" (Zwicker et al., 2002). 
+@@ -109,8 +109,8 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
+ 
+ 	// Apply low-pass filter: every Gaussian should be at least
+ 	// one pixel wide/high. Discard 3rd row and column.
+-	cov[0][0] += 0.3f;
+-	cov[1][1] += 0.3f;
++	cov[0][0] += low_pass;
++	cov[1][1] += low_pass;
+ 	return { float(cov[0][0]), float(cov[0][1]), float(cov[1][1]) };
+ }
+ 
+@@ -179,7 +179,8 @@ __global__ void preprocessCUDA(int P, int D, int M,
+ 	float4* conic_opacity,
+ 	const dim3 grid,
+ 	uint32_t* tiles_touched,
+-	bool prefiltered)
++	bool prefiltered,
++	const float low_pass)
+ {
+ 	auto idx = cg::this_grid().thread_rank();
+ 	if (idx >= P)
+@@ -215,7 +216,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
+ 	}
+ 
+ 	// Compute 2D screen-space covariance matrix
+-	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
++	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix, low_pass);
+ 
+ 	// Invert covariance (EWA algorithm)
+ 	float det = (cov.x * cov.z - cov.y * cov.y);
+@@ -449,7 +450,8 @@ void FORWARD::preprocess(int P, int D, int M,
+ 	float4* conic_opacity,
+ 	const dim3 grid,
+ 	uint32_t* tiles_touched,
+-	bool prefiltered)
++	bool prefiltered,
++	const float low_pass)
+ {
+ 	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
+ 		P, D, M,
+@@ -476,6 +478,7 @@ void FORWARD::preprocess(int P, int D, int M,
+ 		conic_opacity,
+ 		grid,
+ 		tiles_touched,
+-		prefiltered
++		prefiltered,
++		low_pass
+ 		);
+ }
+\ No newline at end of file
+diff --git a/cuda_rasterizer/forward.h b/cuda_rasterizer/forward.h
+index 6323cf8..334f68e 100644
+--- a/cuda_rasterizer/forward.h
++++ b/cuda_rasterizer/forward.h
+@@ -45,7 +45,8 @@ namespace FORWARD
+ 		float4* conic_opacity,
+ 		const dim3 grid,
+ 		uint32_t* tiles_touched,
+-		bool prefiltered);
++		bool prefiltered,
++		const float low_pass);
+ 
+ 	// Main rasterization method.
+ 	void render(
+diff --git a/cuda_rasterizer/rasterizer.h b/cuda_rasterizer/rasterizer.h
+index 59e1923..71a0c65 100644
+--- a/cuda_rasterizer/rasterizer.h
++++ b/cuda_rasterizer/rasterizer.h
+@@ -51,6 +51,7 @@ namespace CudaRasterizer
+ 			float* out_color,
+ 			float* out_depth,
+ 			float* out_opacity,
++			const float low_pass,
+ 			int* radii = nullptr,
+ 			int* n_touched = nullptr,
+ 			bool debug = false);
+@@ -88,7 +89,8 @@ namespace CudaRasterizer
+ 			float* dL_dscale,
+ 			float* dL_drot,
+ 			float* dL_dtau,
+-			bool debug);
++			bool debug,
++			const float low_pass);
+ 	};
+ };
+ 
+diff --git a/cuda_rasterizer/rasterizer_impl.cu b/cuda_rasterizer/rasterizer_impl.cu
+index 236e2cc..4608271 100644
+--- a/cuda_rasterizer/rasterizer_impl.cu
++++ b/cuda_rasterizer/rasterizer_impl.cu
+@@ -218,6 +218,7 @@ int CudaRasterizer::Rasterizer::forward(
+ 	float* out_color,
+ 	float* out_depth,
+ 	float* out_opacity,
++	const float low_pass,
+ 	int* radii,
+ 	int* n_touched,
+ 	bool debug)
+@@ -272,7 +273,8 @@ int CudaRasterizer::Rasterizer::forward(
+ 		geomState.conic_opacity,
+ 		tile_grid,
+ 		geomState.tiles_touched,
+-		prefiltered
++		prefiltered,
++		low_pass
+ 	), debug)
+ 
+ 	// Compute prefix sum over full list of touched tile counts by Gaussians
+@@ -378,7 +380,8 @@ void CudaRasterizer::Rasterizer::backward(
+ 	float* dL_dscale,
+ 	float* dL_drot,
+ 	float* dL_dtau,
+-	bool debug)
++	bool debug,
++	const float low_pass)
+ {
+ 	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
+ 	BinningState binningState = BinningState::fromChunk(binning_buffer, R);
+@@ -451,5 +454,6 @@ void CudaRasterizer::Rasterizer::backward(
+ 		dL_dsh,
+ 		(glm::vec3*)dL_dscale,
+ 		(glm::vec4*)dL_drot,
++		low_pass,
+ 		dL_dtau), debug)
+ }
+\ No newline at end of file
+diff --git a/cuda_rasterizer/rasterizer_impl.h b/cuda_rasterizer/rasterizer_impl.h
+index bc3f0ec..18334dc 100644
+--- a/cuda_rasterizer/rasterizer_impl.h
++++ b/cuda_rasterizer/rasterizer_impl.h
+@@ -12,6 +12,8 @@
+ #pragma once
+ 
+ #include <iostream>
++#include <cstdint> 
++#include <cstddef>
+ #include <vector>
+ #include "rasterizer.h"
+ #include <cuda_runtime_api.h>
+diff --git a/diff_gaussian_rasterization/__init__.py b/diff_gaussian_rasterization/__init__.py
+index 6775f8a..584d82e 100644
+--- a/diff_gaussian_rasterization/__init__.py
++++ b/diff_gaussian_rasterization/__init__.py
+@@ -84,6 +84,7 @@ class _RasterizeGaussians(torch.autograd.Function):
+             raster_settings.campos,
+             raster_settings.prefiltered,
+             raster_settings.debug,
++            raster_settings.low_pass
+         )
+ 
+         # Invoke C++/CUDA rasterizer
+@@ -135,7 +136,8 @@ class _RasterizeGaussians(torch.autograd.Function):
+                 num_rendered,
+                 binningBuffer,
+                 imgBuffer,
+-                raster_settings.debug)
++                raster_settings.debug,
++                raster_settings.low_pass)
+ 
+         # Compute gradients for relevant tensors by invoking backward method
+         if raster_settings.debug:
+@@ -184,6 +186,7 @@ class GaussianRasterizationSettings(NamedTuple):
+     campos : torch.Tensor
+     prefiltered : bool
+     debug : bool
++    low_pass : float
+ 
+ class GaussianRasterizer(nn.Module):
+     def __init__(self, raster_settings):
+diff --git a/rasterize_points.cu b/rasterize_points.cu
+index 7f0d53c..ff42d6d 100644
+--- a/rasterize_points.cu
++++ b/rasterize_points.cu
+@@ -53,7 +53,8 @@ RasterizeGaussiansCUDA(
+ 	const int degree,
+ 	const torch::Tensor& campos,
+ 	const bool prefiltered,
+-	const bool debug)
++	const bool debug,
++	const float low_pass)
+ {
+   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+     AT_ERROR("means3D must have dimensions (num_points, 3)");
+@@ -114,6 +115,7 @@ RasterizeGaussiansCUDA(
+ 		out_color.contiguous().data<float>(),
+ 		out_depth.contiguous().data<float>(),
+ 		out_opaticy.contiguous().data<float>(),
++		low_pass,
+ 		radii.contiguous().data<int>(),
+ 		n_touched.contiguous().data<int>(),
+         debug);
+@@ -145,7 +147,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	const int R,
+ 	const torch::Tensor& binningBuffer,
+ 	const torch::Tensor& imageBuffer,
+-	const bool debug) 
++	const bool debug,
++	const float low_pass) 
+ {
+   const int P = means3D.size(0);
+   const int H = dL_dout_color.size(1);
+@@ -204,7 +207,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	  dL_dscales.contiguous().data<float>(),
+ 	  dL_drotations.contiguous().data<float>(),
+       dL_dtau.contiguous().data<float>(),
+-	  debug);
++	  debug,
++	  low_pass);
+   }
+ 
+   return std::make_tuple(dL_dmeans2D, dL_dcolors, dL_dopacity, dL_dmeans3D, dL_dcov3D, dL_dsh, dL_dscales, dL_drotations, dL_dtau);
+diff --git a/rasterize_points.h b/rasterize_points.h
+index 5d086a2..6fa65ac 100644
+--- a/rasterize_points.h
++++ b/rasterize_points.h
+@@ -36,7 +36,8 @@ RasterizeGaussiansCUDA(
+ 	const int degree,
+ 	const torch::Tensor& campos,
+     const bool prefiltered,
+-	const bool debug);
++	const bool debug,
++	const float low_pass);
+ 
+ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+  RasterizeGaussiansBackwardCUDA(
+@@ -62,7 +63,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
+ 	const int R,
+ 	const torch::Tensor& binningBuffer,
+ 	const torch::Tensor& imageBuffer,
+-	const bool debug);
++	const bool debug,
++	const float low_pass);
+ 		
+ torch::Tensor markVisible(
+ 		torch::Tensor& means3D,

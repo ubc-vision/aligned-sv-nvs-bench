@@ -1,0 +1,1686 @@
+diff --git a/configs/LVSM_scene_decoder_only.yaml b/configs/LVSM_scene_decoder_only.yaml
+index 38684b6..0b09890 100644
+--- a/configs/LVSM_scene_decoder_only.yaml
++++ b/configs/LVSM_scene_decoder_only.yaml
+@@ -21,7 +21,7 @@ model:
+ training:
+   amp_dtype: bf16
+   api_key_path: ./configs/api_keys.yaml
+-  batch_size_per_gpu: 8
++  batch_size_per_gpu: 1
+   beta1: 0.9
+   beta2: 0.95
+   allowed_gradnorm_factor: 5
+@@ -29,21 +29,21 @@ training:
+   scene_scale_factor: 1.35
+   checkpoint_dir: ./experiments/checkpoints/LVSM_scene_decoder_only
+   checkpoint_every: 2000
+-  dataset_name: data.dataset_scene.Dataset
+-  dataset_path: ./preprocessed_data/train/full_list.txt
++  dataset_name: data.dataset_canonical.Dataset  # torch-free: reads assets/data/canonical_square
++  dataset_path: ./scene_lists/tnt-viewcrafter.txt
+   grad_accum_steps: 1
+   grad_checkpoint_every: 1
+   grad_clip_norm: 1.0
+ 
+-  l2_loss_weight: 1.0
++  l2_loss_weight: 0.0 #1.0
+   lpips_loss_weight: 0.0
+-  perceptual_loss_weight: 0.5
++  perceptual_loss_weight: 0.0 #0.5
+ 
+   lr: 0.0004
+   train_steps: 100000
+ 
+ 
+-  num_input_views: 2
++  num_input_views: 1 #2
+   num_target_views: 6
+   num_threads: 8
+   num_views: 8
+@@ -53,7 +53,7 @@ training:
+ 
+ 
+   square_crop: true
+-  target_has_input: true
++  target_has_input: false
+   use_amp: true
+   use_rel_pose: false
+   use_tf32: true
+@@ -71,9 +71,21 @@ training:
+ 
+ # inference / evaluation
+ inference:
+-  if_inference: False
+-  compute_metrics: False
+-  view_idx_file_path: ./data/evaluation_index_re10k.json
++  if_inference: True
++  compute_metrics: True
++  use_mask_for_metrics: true
++  # Optional: subdir under inference_out_dir (e.g. "tnt-viewcrafter") for dataset/scene layout
++  dataset_subdir: ""
++  # Exclude frames from metrics when covisible (mask) ratio below this (masked-out black excluded from PSNR/SSIM/LPIPS)
++  min_covisible_ratio: 0.05
++  # view_idx_file_path: ./data/evaluation_index_re10k.json
++  refine_pose: true
++  use_mask_for_tto: true   # TTO loss only on covisible pixels (mask >= 0.5)
++  pose_refine_iters: 100
++  tto_lr: 5.0e-3
++  tto_weight_decay: 1.0e-4
++  tto_patience: 10         # early stop if loss delta < tto_loss_delta for this many steps
++  tto_loss_delta: 0.00001  # 1e-5
+   render_video: False
+   render_video_config:
+     traj_type: interpolate
+diff --git a/data/dataset_canonical.py b/data/dataset_canonical.py
+new file mode 100644
+index 0000000..a19f9fa
+--- /dev/null
++++ b/data/dataset_canonical.py
+@@ -0,0 +1,361 @@
++"""LVSM dataset that reads directly from the repo's canonical assets.
++
++Replaces ``data.dataset_scene_single`` which depended on a stale
++``baselines/lvsm/preprocessed_data`` symlink whose context view was the wrong
++frame for DTU and DL3DV (see fix/lvsm-bug-dl3dv-dtu).
++
++Each scene is loaded from::
++
++    assets/data/canonical/<dataset>/<scene>/
++        images/<frame>.png
++        masks/<frame>_mask.png
++        sparse/0/{cameras.txt,images.txt}      # PINHOLE intrinsics + w2c quat+t
++        train_test_split.json                  # {"train_ids":[k],"test_ids":[...]}
++
++``training.dataset_path`` is a text file with one ``<dataset>/<scene>`` token
++per line. The context (input) view is always the canonical train frame; targets
++are the canonical test frames that have a pose in sparse/0 (frames missing from
++sparse/0 are skipped — typically ~1 per scene where DUSt3R failed to register).
++"""
++
++import json
++import os
++import re
++from pathlib import Path
++
++import numpy as np
++import PIL.Image
++import torch
++import torch.nn.functional as F
++from torch.utils.data import Dataset as TorchDataset
++
++
++def _repo_root() -> Path:
++    root = Path(__file__).resolve()
++    while root.parent != root and not (root / "assets" / "splits").is_dir():
++        root = root.parent
++    return root
++
++
++def _read_cameras_txt(path: Path):
++    """Return ``{camera_id: (fx, fy, cx, cy, w, h)}`` from a COLMAP cameras.txt."""
++    cams = {}
++    with open(path) as f:
++        for line in f:
++            line = line.strip()
++            if not line or line.startswith("#"):
++                continue
++            parts = line.split()
++            cam_id = int(parts[0])
++            model = parts[1]
++            w, h = int(parts[2]), int(parts[3])
++            if model != "PINHOLE":
++                raise ValueError(f"Unsupported camera model {model!r} in {path}")
++            fx, fy, cx, cy = (float(x) for x in parts[4:8])
++            cams[cam_id] = (fx, fy, cx, cy, w, h)
++    return cams
++
++
++def _qvec_to_rotmat(qw, qx, qy, qz):
++    R = np.array([
++        [1 - 2 * qy * qy - 2 * qz * qz, 2 * qx * qy - 2 * qz * qw,     2 * qx * qz + 2 * qy * qw],
++        [2 * qx * qy + 2 * qz * qw,     1 - 2 * qx * qx - 2 * qz * qz, 2 * qy * qz - 2 * qx * qw],
++        [2 * qx * qz - 2 * qy * qw,     2 * qy * qz + 2 * qx * qw,     1 - 2 * qx * qx - 2 * qy * qy],
++    ], dtype=np.float64)
++    return R
++
++
++def _read_images_txt(path: Path):
++    """Return ``{image_name: w2c_4x4_np}`` from a COLMAP images.txt.
++
++    Standard COLMAP format has two lines per entry (pose + 2D points), but our
++    canonical writer omits the 2D points line entirely. Parse pose lines by
++    pattern (10 whitespace-separated tokens ending in ``*.png``) so both
++    layouts work.
++    """
++    poses = {}
++    with open(path) as f:
++        for raw in f:
++            line = raw.strip()
++            if not line or line.startswith("#"):
++                continue
++            parts = line.split()
++            if len(parts) < 10 or not parts[-1].endswith(".png"):
++                continue  # skip 2D points lines if present
++            qw, qx, qy, qz = (float(x) for x in parts[1:5])
++            tx, ty, tz = (float(x) for x in parts[5:8])
++            name = parts[9]
++            R = _qvec_to_rotmat(qw, qx, qy, qz)
++            w2c = np.eye(4, dtype=np.float64)
++            w2c[:3, :3] = R
++            w2c[:3, 3] = (tx, ty, tz)
++            poses[name] = w2c
++    return poses
++
++
++_FRAME_ID_RE = re.compile(r"(\d+)")
++
++
++def _id_to_name_map(names) -> dict:
++    """Map ``frame_id (int) -> filename`` by parsing the integer in each stem.
++
++    Handles every canonical naming convention we ship:
++      ``000025.png`` (re10k, dtu, 6-digit), ``0001.png`` (tnt-viewcrafter, 4-digit),
++      ``frame_0.png`` (re10k-viewcrafter, no padding), ``frame_00081.png`` (dl3dv10).
++    """
++    mapping = {}
++    for name in names:
++        stem = Path(name).stem
++        m = _FRAME_ID_RE.search(stem)
++        if m:
++            mapping[int(m.group(1))] = name
++    return mapping
++
++
++def _mask_name_for_id(frame_id: int) -> str:
++    """Canonical mask filename — always 6-digit padded across all datasets."""
++    return f"{frame_id:06d}_mask.png"
++
++
++class Dataset(TorchDataset):
++    def __init__(self, config):
++        super().__init__()
++        self.config = config
++        self.root = _repo_root()
++        # LVSM is 256²-only, so read the pre-squared canonical tree (square images,
++        # masks, and sparse/0 intrinsics) and simply downsize to 256² — no on-the-fly
++        # aspect resize + centre crop. Overridable via training.canonical_dir_name.
++        canonical_dir_name = self.config.training.get("canonical_dir_name", "canonical_square")
++        self.canonical_dir = self.root / "assets" / "data" / canonical_dir_name
++        self.splits_dir = self.root / "assets" / "splits"
++
++        with open(self.config.training.dataset_path) as f:
++            scene_tokens = [ln.strip() for ln in f if ln.strip()]
++
++        self.scenes = []
++        for tok in scene_tokens:
++            # Accept "<dataset>/<scene>" or an absolute path to a scene directory.
++            if "/" in tok and not tok.endswith(".json"):
++                if os.path.isabs(tok):
++                    p = Path(tok)
++                    dataset_name = p.parent.name
++                    scene_name = p.name
++                else:
++                    dataset_name, scene_name = tok.split("/", 1)
++            else:
++                raise ValueError(
++                    f"dataset_path entry must be '<dataset>/<scene>', got: {tok!r}"
++                )
++            self.scenes.append((dataset_name, scene_name))
++
++        self.inference = self.config.inference.get("if_inference", False)
++
++    def __len__(self):
++        return len(self.scenes)
++
++    def _load_split(self, dataset_name: str, scene_name: str):
++        # Prefer the per-scene file inside canonical; fall back to assets/splits.
++        local = self.canonical_dir / dataset_name / scene_name / "train_test_split.json"
++        global_ = self.splits_dir / dataset_name / f"{scene_name}.json"
++        path = local if local.is_file() else global_
++        with open(path) as f:
++            split = json.load(f)
++        return list(split["train_ids"]), list(split["test_ids"])
++
++    def _build_frames(self, dataset_name: str, scene_name: str):
++        """Return ``(frames, image_indices, metadata_indices)``.
++
++        ``frames`` is the list of frame dicts with absolute ``image_path``,
++        ``fxfycxcy`` (pixel units in original image), and ``w2c`` (4x4).
++        ``metadata_indices`` carry the position in [train, *test_present]
++        for canonical mask lookup (position 0 = train, no mask).
++        """
++        scene_dir = self.canonical_dir / dataset_name / scene_name
++        cams = _read_cameras_txt(scene_dir / "sparse" / "0" / "cameras.txt")
++        poses = _read_images_txt(scene_dir / "sparse" / "0" / "images.txt")
++        # Single-camera assumption for all canonical scenes (verified for all 5 datasets).
++        cam_id = next(iter(cams))
++        fx, fy, cx, cy, _, _ = cams[cam_id]
++
++        if os.environ.get("LOG_INTRINSICS"):
++            print(
++                f"[intrinsics] method=lvsm canonical_dir={self.canonical_dir.name} "
++                f"scene={dataset_name}/{scene_name} fx={fx:.6f} fy={fy:.6f} "
++                f"cx={cx:.6f} cy={cy:.6f} fy/fx={fy / fx:.6f} (pixels)",
++                flush=True,
++            )
++
++        train_ids, test_ids = self._load_split(dataset_name, scene_name)
++        if len(train_ids) != 1:
++            raise ValueError(
++                f"Expected exactly one train_id for {dataset_name}/{scene_name}, "
++                f"got {train_ids}"
++            )
++        train_id = int(train_ids[0])
++
++        id_to_name = _id_to_name_map(poses.keys())
++        ordered_ids = [train_id] + [int(t) for t in test_ids]
++        frames = []
++        metadata_indices = []  # position in the [train, *test_ids] list
++        for pos, fid in enumerate(ordered_ids):
++            fname = id_to_name.get(fid)
++            if fname is None:
++                if pos == 0:
++                    raise RuntimeError(
++                        f"Train frame id={fid} missing from sparse/0 for "
++                        f"{dataset_name}/{scene_name} (have ids: "
++                        f"{sorted(id_to_name.keys())[:10]}...)"
++                    )
++                continue
++            img_path = scene_dir / "images" / fname
++            if not img_path.is_file():
++                continue
++            frames.append({
++                "image_path": str(img_path),
++                "fxfycxcy": [fx, fy, cx, cy],
++                "w2c": poses[fname].tolist(),
++                "_metadata_idx": pos,
++                "_frame_id": fid,
++                "_image_name": fname,
++            })
++            metadata_indices.append(pos)
++
++        return frames, metadata_indices
++
++    def _canonical_mask_path(self, dataset_name: str, scene_name: str,
++                             metadata_idx: int, frame_id: int) -> str | None:
++        """Resolve the canonical co-visible mask for a test frame, or None for train."""
++        if metadata_idx == 0:
++            return None  # train frame: no covisible mask
++        mask_path = (
++            self.canonical_dir / dataset_name / scene_name
++            / "masks" / _mask_name_for_id(frame_id)
++        )
++        return str(mask_path) if mask_path.is_file() else None
++
++    def preprocess_frames(self, frames_chosen, dataset_name, scene_name):
++        resize_h = self.config.model.image_tokenizer.image_size
++        patch_size = self.config.model.image_tokenizer.patch_size
++        square_crop = self.config.training.get("square_crop", False)
++
++        # Auto-detect square inputs (canonical_square / torch_square chunks):
++        # the LVSM checkpoint is 256x256, so force the resize target to 256x256
++        # regardless of the configured image_tokenizer.image_size.
++        if frames_chosen:
++            with PIL.Image.open(frames_chosen[0]["image_path"]) as _probe:
++                _pw, _ph = _probe.size
++            if _pw == _ph:
++                resize_h = 256
++
++        images, intrinsics, masks = [], [], []
++        for cur_frame in frames_chosen:
++            image = PIL.Image.open(cur_frame["image_path"])
++            ow, oh = image.size
++
++            resize_w = int(resize_h / oh * ow)
++            resize_w = int(round(resize_w / patch_size) * patch_size)
++            start_h, start_w = 0, 0
++
++            image = image.resize((resize_w, resize_h), resample=PIL.Image.LANCZOS)
++            if square_crop:
++                min_size = min(resize_h, resize_w)
++                start_h = (resize_h - min_size) // 2
++                start_w = (resize_w - min_size) // 2
++                image = image.crop((start_w, start_h, start_w + min_size, start_h + min_size))
++            final_w, final_h = image.size
++
++            image_np = np.array(image) / 255.0
++            image_t = torch.from_numpy(image_np).permute(2, 0, 1).float()
++
++            fxfycxcy = np.array(cur_frame["fxfycxcy"], dtype=np.float64)
++            rx, ry = resize_w / ow, resize_h / oh
++            fxfycxcy *= (rx, ry, rx, ry)
++            if square_crop:
++                fxfycxcy[2] -= start_w
++                fxfycxcy[3] -= start_h
++            intrinsics.append(torch.from_numpy(fxfycxcy).float())
++            images.append(image_t)
++
++            mask_tensor = None
++            mp = self._canonical_mask_path(
++                dataset_name, scene_name,
++                cur_frame["_metadata_idx"], cur_frame["_frame_id"],
++            )
++            if mp is not None:
++                mask_img = PIL.Image.open(mp).convert("L")
++                # Covisible mask must match the image's native size — PnP/TTO consume
++                # it at the working resolution, so a silent independent resize would
++                # corrupt pose refinement. Fail loudly instead of reconciling.
++                if mask_img.size != (ow, oh):
++                    raise ValueError(
++                        f"Covisible mask size {mask_img.size} != image size {(ow, oh)} "
++                        f"for {mp}; use canonical_square (256x256) masks matching the images, "
++                        "not native-resolution masks."
++                    )
++                mask_img = mask_img.resize((resize_w, resize_h), resample=PIL.Image.NEAREST)
++                if square_crop:
++                    mask_img = mask_img.crop((start_w, start_h, start_w + final_w, start_h + final_h))
++                mask_arr = (np.array(mask_img).astype(np.float32) / 255.0 > 0.5).astype(np.float32)
++                mask_tensor = torch.from_numpy(mask_arr).float()
++            if mask_tensor is None:
++                mask_tensor = torch.ones((image_t.shape[1], image_t.shape[2]), dtype=torch.float32)
++            masks.append(mask_tensor)
++
++        images = torch.stack(images, dim=0)
++        intrinsics = torch.stack(intrinsics, dim=0)
++        w2cs = np.stack([np.array(f["w2c"]) for f in frames_chosen])
++        c2ws = torch.from_numpy(np.linalg.inv(w2cs)).float()
++        masks = torch.stack(masks, dim=0)
++        return images, intrinsics, c2ws, masks
++
++    def preprocess_poses(self, in_c2ws: torch.Tensor, scene_scale_factor: float = 1.35):
++        center = in_c2ws[:, :3, 3].mean(0)
++        avg_forward = F.normalize(in_c2ws[:, :3, 2].mean(0), dim=-1)
++        avg_down = in_c2ws[:, :3, 1].mean(0)
++        avg_right = F.normalize(torch.cross(avg_down, avg_forward, dim=-1), dim=-1)
++        avg_down = F.normalize(torch.cross(avg_forward, avg_right, dim=-1), dim=-1)
++
++        avg_pose = torch.eye(4, device=in_c2ws.device)
++        avg_pose[:3, :3] = torch.stack([avg_right, avg_down, avg_forward], dim=-1)
++        avg_pose[:3, 3] = center
++        avg_pose = torch.linalg.inv(avg_pose)
++        in_c2ws = avg_pose @ in_c2ws
++
++        scene_scale = torch.max(torch.abs(in_c2ws[:, :3, 3])) * scene_scale_factor
++        in_c2ws[:, :3, 3] /= scene_scale
++        return in_c2ws
++
++    def __getitem__(self, idx):
++        dataset_name, scene_name = self.scenes[idx]
++
++        frames, metadata_positions = self._build_frames(dataset_name, scene_name)
++        if not frames:
++            raise RuntimeError(f"Scene '{dataset_name}/{scene_name}' produced 0 frames.")
++
++        # Context = position 0 (canonical train); targets = positions 1..N.
++        context_idx_positions = [0]
++        target_idx_positions = list(range(1, len(frames)))
++
++        input_images, input_intrinsics, input_c2ws, input_masks = self.preprocess_frames(
++            frames, dataset_name, scene_name,
++        )
++        scene_scale_factor = self.config.training.get("scene_scale_factor", 1.35)
++        # Ablation: skip LVSM's recenter+rescale pose normalization to feed raw
++        # (world-scale) c2w poses to the model.
++        if not self.config.training.get("no_pose_norm", False):
++            input_c2ws = self.preprocess_poses(input_c2ws, scene_scale_factor)
++
++        image_indices = torch.tensor(metadata_positions, dtype=torch.long).unsqueeze(-1)  # [v, 1]
++        scene_indices = torch.full_like(image_indices, idx)
++        indices = torch.cat([image_indices, scene_indices], dim=-1)  # [v, 2]
++
++        return {
++            "image": input_images,
++            "c2w": input_c2ws,
++            "fxfycxcy": input_intrinsics,
++            "mask": input_masks,
++            "index": indices,
++            "scene_name": scene_name,
++            "context_index": torch.tensor(context_idx_positions, dtype=torch.long),
++            "target_index": torch.tensor(target_idx_positions, dtype=torch.long),
++        }
+diff --git a/inference_refine.py b/inference_refine.py
+new file mode 100644
+index 0000000..a2d41cb
+--- /dev/null
++++ b/inference_refine.py
+@@ -0,0 +1,394 @@
++# Copyright (c) 2025 Haian Jin. Created for the LVSM project (ICLR 2025).
++
++import importlib
++import os
++import torch
++import ipdb
++import numpy as np
++import cv2
++from types import SimpleNamespace
++from torch.nn.parallel import DistributedDataParallel as DDP
++from torch.utils.data import DataLoader, DistributedSampler
++import torch.distributed as dist
++from setup import init_config, init_distributed
++from utils.metric_utils import export_results
++
++# --- 2D-2D essential-matrix pose (△ PnP substitute for LVSM) ---------------
++# LVSM produces no 3D point cloud, so the +PnP+TTO protocol cannot run a true
++# 3D-2D PnP. As a best-effort substitute we match the real input view against
++# the real GT target view with SuperPoint+LightGlue (the same matcher the
++# ViewCrafter baseline uses for its PnP), recover the relative pose from the
++# essential matrix, resolve the translation-scale ambiguity from the init
++# camera-center baseline, and hand the resulting pose to TTO as its init.
++try:
++    from lightglue import LightGlue, SuperPoint
++    from lightglue.utils import rbd
++    _LIGHTGLUE_AVAILABLE = True
++except Exception:
++    _LIGHTGLUE_AVAILABLE = False
++
++_LG_EXTRACTOR = None
++_LG_MATCHER = None
++
++
++def _get_matcher(device):
++    """Lazy-init SuperPoint + LightGlue (same setup as ViewCrafter/DepthSplat)."""
++    global _LG_EXTRACTOR, _LG_MATCHER
++    if _LG_EXTRACTOR is None:
++        if not _LIGHTGLUE_AVAILABLE:
++            raise ImportError("LightGlue not importable in the lvsm env; "
++                              "install cvg/LightGlue@746fac2 + kornia.")
++        _LG_EXTRACTOR = SuperPoint(max_num_keypoints=2048).eval().to(device)
++        _LG_MATCHER = LightGlue(features="superpoint").eval().to(device)
++    return _LG_EXTRACTOR, _LG_MATCHER
++
++
++def _to_01(x):
++    x = x.float()
++    if x.min().item() < 0:
++        return (x + 1.0) * 0.5
++    return x.clamp(0.0, 1.0)
++
++
++def _match_lightglue(img_ref, img_tgt, device):
++    """img_ref/img_tgt: [3, H, W] torch. Returns (pts_ref, pts_tgt) (N,2) numpy
++    in pixel coords, or (None, None) if too few matches."""
++    ext, matcher = _get_matcher(device)
++    r = _to_01(img_ref).unsqueeze(0).to(device)
++    t = _to_01(img_tgt).unsqueeze(0).to(device)
++    with torch.no_grad():
++        f0 = ext.extract(r)
++        f1 = ext.extract(t)
++        if f0["keypoints"].size(1) < 8 or f1["keypoints"].size(1) < 8:
++            return None, None
++        m01 = matcher({"image0": f0, "image1": f1})
++    f0, f1, m01 = [rbd(x) for x in [f0, f1, m01]]
++    matches = m01["matches"]
++    if matches.size(0) < 8:
++        return None, None
++    p0 = f0["keypoints"][matches[:, 0]].cpu().numpy().astype(np.float64)
++    p1 = f1["keypoints"][matches[:, 1]].cpu().numpy().astype(np.float64)
++    return p0, p1
++
++
++def _fxfycxcy_to_K(fxfycxcy):
++    fx, fy, cx, cy = [float(v) for v in fxfycxcy]
++    return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
++
++
++def essential_pose_2d2d(img_in, img_tgt, K_in, K_tgt, c2w_in, c2w_tgt_init,
++                        mask_tgt=None, device="cuda"):
++    """Recover a refined target c2w from a 2D-2D essential matrix.
++
++    Match input-view <-> GT-target with SuperPoint+LightGlue, estimate the
++    essential matrix (points normalised by each camera's intrinsics -> K=I),
++    recover (R, t_unit) via cheirality, then fix the unknown translation scale
++    from the init camera-center baseline. Returns a [4,4] c2w tensor, or None
++    on match/solve failure (caller keeps the init pose -> pure TTO).
++    """
++    tgt = img_tgt
++    if mask_tgt is not None:
++        m = mask_tgt.to(img_tgt.device).float()
++        if m.dim() == 2:
++            m = m.unsqueeze(0)
++        tgt = tgt * (m >= 0.5).float()
++    p_in, p_tgt = _match_lightglue(img_in, tgt, device)
++    if p_in is None or len(p_in) < 8:
++        return None
++
++    def _norm(pts, K):
++        return np.stack([(pts[:, 0] - K[0, 2]) / K[0, 0],
++                         (pts[:, 1] - K[1, 2]) / K[1, 1]], axis=1)
++
++    n_in = _norm(p_in, K_in)
++    n_tgt = _norm(p_tgt, K_tgt)
++    K_id = np.eye(3, dtype=np.float64)
++    thr = 1.5 / float((K_in[0, 0] + K_tgt[0, 0]) * 0.5)  # ~1.5 px in bearing coords
++    E, _ = cv2.findEssentialMat(n_in, n_tgt, K_id, method=cv2.RANSAC,
++                                prob=0.999, threshold=thr)
++    if E is None or E.shape != (3, 3):
++        return None
++    n_pts, R, t, mask_pose = cv2.recoverPose(E, n_in, n_tgt, K_id)
++    n_inl = int(mask_pose.sum()) if mask_pose is not None else 0
++    if n_inl < 8:
++        return None
++
++    # X_cam_tgt = R X_cam_in + s*t  ->  w2c_tgt = [R@R_in | R@t_in + s*t]
++    c2w_in_np = c2w_in.detach().cpu().numpy().astype(np.float64)
++    c2w_ti_np = c2w_tgt_init.detach().cpu().numpy().astype(np.float64)
++    w2c_in = np.linalg.inv(c2w_in_np)
++    R_in, t_in = w2c_in[:3, :3], w2c_in[:3, 3]
++    s = float(np.linalg.norm(c2w_ti_np[:3, 3] - c2w_in_np[:3, 3]))  # init baseline
++    R_tgt = R @ R_in
++    t_tgt = R @ t_in + s * t.reshape(3)
++    w2c_tgt = np.eye(4, dtype=np.float64)
++    w2c_tgt[:3, :3] = R_tgt
++    w2c_tgt[:3, 3] = t_tgt
++    c2w_tgt = np.linalg.inv(w2c_tgt)
++    return torch.tensor(c2w_tgt, dtype=torch.float32, device=device)
++
++# Load config and read(override) arguments from CLI
++config = init_config()
++
++os.environ["OMP_NUM_THREADS"] = str(config.training.get("num_threads", 1))
++
++# Set up DDP training/inference and Fix random seed
++try:
++    ddp_info = init_distributed(seed=777)
++except Exception as e:
++    print(f"Error initializing distributed training: {e}")
++    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
++    if device.type == "cuda":
++        torch.cuda.set_device(device)
++    ddp_info = SimpleNamespace(
++        local_rank=0,
++        global_rank=0,
++        world_size=1,
++        device=device,
++        is_main_process=True,
++        seed=777,
++        distributed=False,
++    )
++
++if getattr(ddp_info, "distributed", False):
++    dist.barrier()
++
++
++# Set up tf32
++torch.backends.cuda.matmul.allow_tf32 = config.training.use_tf32
++torch.backends.cudnn.allow_tf32 = config.training.use_tf32
++amp_dtype_mapping = {
++    "fp16": torch.float16, 
++    "bf16": torch.bfloat16, 
++    "fp32": torch.float32, 
++    'tf32': torch.float32
++}
++
++
++# Load data
++dataset_name = config.training.get("dataset_name", "data.dataset.Dataset")
++module, class_name = dataset_name.rsplit(".", 1)
++print(module, class_name)
++Dataset = importlib.import_module(module).__dict__[class_name]
++dataset = Dataset(config)
++
++datasampler = DistributedSampler(dataset) if ddp_info.distributed else None
++dataloader = DataLoader(
++    dataset,
++    batch_size=config.training.batch_size_per_gpu,
++    shuffle=False,
++    num_workers=config.training.num_workers,
++    prefetch_factor=config.training.prefetch_factor,
++    persistent_workers=True,
++    pin_memory=False,
++    drop_last=True,
++    sampler=datasampler
++)
++dataloader_iter = iter(dataloader)
++
++if ddp_info.distributed:
++    dist.barrier()
++
++
++
++# Import model and load checkpoint
++module, class_name = config.model.class_name.rsplit(".", 1)
++LVSM = importlib.import_module(module).__dict__[class_name]
++model = LVSM(config).to(ddp_info.device)
++if ddp_info.distributed:
++    model = DDP(model, device_ids=[ddp_info.local_rank])
++model_to_use = model.module if ddp_info.distributed else model
++model_to_use.load_ckpt(config.training.checkpoint_dir)
++
++
++if ddp_info.is_main_process:
++    print(f"Running inference; save results to: {config.inference_out_dir}")
++    # Suppress the warning by setting weights_only=True
++    import warnings
++    warnings.filterwarnings('ignore', category=FutureWarning)
++
++if ddp_info.distributed:
++    dist.barrier()
++
++
++if datasampler is not None:
++    datasampler.set_epoch(0)
++model.eval()
++
++# with torch.no_grad(), torch.autocast(
++#     enabled=config.training.use_amp,
++#     device_type="cuda",
++#     dtype=amp_dtype_mapping[config.training.amp_dtype],
++# ):
++#     for batch in dataloader:
++#         batch = {k: v.to(ddp_info.device) if type(v) == torch.Tensor else v for k, v in batch.items()}
++#         result = model(batch)
++#         if config.inference.get("render_video", False):
++#             renderer = model.module if ddp_info.distributed else model
++#             result = renderer.render_video(result, **config.inference.render_video_config)
++#         export_results(
++#             result,
++#             config.inference_out_dir,
++#             compute_metrics=config.inference.get("compute_metrics"),
++#             use_mask_for_metrics=config.inference.get("use_mask_for_metrics", False),
++#         )
++#     torch.cuda.empty_cache()
++
++for batch in dataloader:
++    batch = {k: v.to(ddp_info.device) if type(v) == torch.Tensor else v
++             for k, v in batch.items()}
++
++    batch_new = batch.copy()
++
++    # ------------------------
++    # 1) Initial forward pass
++    # ------------------------
++    with torch.no_grad(), torch.autocast(
++        enabled=config.training.use_amp,
++        device_type="cuda",
++        dtype=amp_dtype_mapping[config.training.amp_dtype],
++    ):
++        result = model(batch)
++
++    # Keep the pre-TTO (init) render so the pipeline stages can be visualized
++    # later. For LVSM this init == the "post-PnP" stage too (no true PnP).
++    result_init = result
++
++    # For debugging
++    # ipdb.set_trace()
++
++    # ------------------------
++    # 2) Pose refinement / TTO (view-dependent, mask-aware)
++    # ------------------------
++    # PnP axis (△ best-effort): LVSM has no 3D points, so the pnp_tto protocol
++    # cannot run a true 3D-2D PnP. Instead we recover each target pose from a
++    # 2D-2D essential matrix (SuperPoint+LightGlue match of the real input view
++    # against the real GT target), scale-fixed by the init camera baseline, and
++    # hand that pose to TTO as its init. mask / PnP / TTO toggle independently
++    # via use_mask_for_tto / use_pnp / refine_pose.
++    use_pnp = config.inference.get("use_pnp", False)
++    if use_pnp:
++        num_t = result.target.c2w.shape[1]
++        b_sz = result.target.c2w.shape[0]
++        use_mask_pnp = config.inference.get("use_mask_for_tto", True)
++        dev = result.target.c2w.device
++        n_ok = 0
++        for bi in range(b_sz):
++            img_in = result.input.image[bi, 0]  # single input view (num_input_views=1)
++            K_in = _fxfycxcy_to_K(result.input.fxfycxcy[bi, 0])
++            for vid in range(num_t):
++                mask_tgt = None
++                if use_mask_pnp and getattr(result.target, "mask", None) is not None:
++                    mask_tgt = result.target.mask[bi, vid]
++                ess = essential_pose_2d2d(
++                    img_in, result.target.image[bi, vid],
++                    K_in, _fxfycxcy_to_K(result.target.fxfycxcy[bi, vid]),
++                    result.input.c2w[bi, 0], result.target.c2w[bi, vid],
++                    mask_tgt=mask_tgt, device=dev,
++                )
++                if ess is not None:
++                    result.target.c2w[bi, vid] = ess
++                    batch_new["c2w"][bi, vid + 1] = ess
++                    n_ok += 1
++        print(f"[lvsm] 2D-2D essential pose accepted {n_ok}/{b_sz * num_t} "
++              f"target views (SuperPoint+LightGlue)")
++
++        # If TTO is off, re-render at the essential pose so the +PnP effect is
++        # reflected in the exported renders (the +PnP+TTO cell keeps TTO on and
++        # re-renders below after refinement).
++        if not config.inference.get("refine_pose", False):
++            with torch.no_grad(), torch.autocast(
++                enabled=config.training.use_amp,
++                device_type="cuda",
++                dtype=amp_dtype_mapping[config.training.amp_dtype],
++            ):
++                result = model(batch_new)
++
++    if config.inference.get("refine_pose", False):
++        num_views = result.target.c2w.shape[1]
++        use_mask_for_tto = config.inference.get("use_mask_for_tto", True)
++        tto_mask = None
++        if use_mask_for_tto and getattr(result.target, "mask", None) is not None:
++            tto_mask = result.target.mask  # [b, v, H, W]
++
++        for vid in range(num_views):
++            refined_pose = model_to_use.refine_pose(
++                result.input,
++                result.target,
++                view_idx=vid,
++                num_iters=config.inference.get("pose_refine_iters", 100),
++                lr=config.inference.get("tto_lr", 5e-3),
++                weight_decay=config.inference.get("tto_weight_decay", 1e-4),
++                mask=tto_mask,
++                tto_patience=config.inference.get("tto_patience", 10),
++                tto_loss_delta=config.inference.get("tto_loss_delta", 1e-5),
++            )
++            batch_new["c2w"][:, vid + 1] = refined_pose
++
++        # Debug: dump init (pre-TTO) vs refined (post-TTO) target c2w per scene
++        # so the TTO se(3) correction can be inspected offline.
++        if config.inference.get("save_init_render", False):
++            import numpy as _np
++            _sc = batch["scene_name"][0]
++            _sc = _sc.decode("utf-8") if isinstance(_sc, bytes) else _sc
++            _pd = os.path.join(config.inference_out_dir + "_init", _sc)
++            os.makedirs(_pd, exist_ok=True)
++            _np.savez(
++                os.path.join(_pd, "tto_poses.npz"),
++                init_c2w=result.target.c2w[0].detach().cpu().numpy(),
++                refined_c2w=batch_new["c2w"][0, 1:].detach().cpu().numpy(),
++                fxfycxcy=result.target.fxfycxcy[0].detach().cpu().numpy(),
++            )
++
++        # ------------------------
++        # 3) full render again with the refined pose
++        # ------------------------
++        with torch.no_grad(), torch.autocast(
++            enabled=config.training.use_amp,
++            device_type="cuda",
++            dtype=amp_dtype_mapping[config.training.amp_dtype],
++        ):
++            result = model(batch_new)
++
++    # ------------------------
++    # 4) Optional video rendering
++    # ------------------------
++    if config.inference.get("render_video", False):
++        renderer = model.module if ddp_info.distributed else model
++        result = renderer.render_video(result, **config.inference.render_video_config)
++
++    # ------------------------
++    # 5) save/export
++    # ------------------------
++    export_results(
++        result,
++        config.inference_out_dir,
++        use_mask_for_metrics=config.inference.get("use_mask_for_metrics", False),
++        dataset_subdir=config.inference.get("dataset_subdir", ""),
++        min_covisible_ratio=config.inference.get("min_covisible_ratio", 0.05),
++    )
++
++    # Optional: also dump the pre-TTO (init) render to a sibling "<out>_init" dir
++    # for pipeline-stage visualization (n-stage viz). Reuses the same export so
++    # the frame indexing / GT-resize match the final renders exactly.
++    if config.inference.get("save_init_render", False):
++        export_results(
++            result_init,
++            config.inference_out_dir + "_init",
++            use_mask_for_metrics=config.inference.get("use_mask_for_metrics", False),
++            dataset_subdir=config.inference.get("dataset_subdir", ""),
++            min_covisible_ratio=config.inference.get("min_covisible_ratio", 0.05),
++        )
++
++    # Single-scene mode: stop after the first batch (one scene per batch).
++    if config.inference.get("single_scene", False):
++        break
++
++torch.cuda.empty_cache()
++
++if ddp_info.distributed:
++    dist.barrier()
++if ddp_info.distributed:
++    dist.barrier()
++    dist.destroy_process_group()
++exit(0)
+\ No newline at end of file
+diff --git a/model/LVSM_scene_decoder_only.py b/model/LVSM_scene_decoder_only.py
+index 941023d..d210608 100644
+--- a/model/LVSM_scene_decoder_only.py
++++ b/model/LVSM_scene_decoder_only.py
+@@ -11,7 +11,63 @@ import traceback
+ from utils import camera_utils, data_utils 
+ from .transformer import QK_Norm_TransformerBlock, init_weights
+ from .loss import LossComputer
+-
++from torch.cuda.amp import autocast
++import torch.nn.functional as F
++
++import ipdb
++def hat(w):
++    wx, wy, wz = w[...,0], w[...,1], w[...,2]
++    O = torch.zeros_like(wx)
++    return torch.stack([
++        torch.stack([ O, -wz,  wy], -1),
++        torch.stack([ wz,  O, -wx], -1),
++        torch.stack([-wy,  wx,  O], -1)
++    ], dim=-2)
++
++def se3_exp(xi):
++    # xi: (..., 6) as [rot_axis_angle (3), trans (3)]
++    w, v = xi[..., :3], xi[..., 3:]
++    theta = torch.norm(w, dim=-1, keepdim=True)
++    eps = 1e-8
++    theta = torch.clamp(theta, min=eps)
++
++    w_hat = hat(w / theta)
++
++    I = torch.eye(3, device=xi.device).expand(xi.shape[:-1] + (3,3))
++    R = (I +
++         torch.sin(theta)[..., None] * w_hat +
++         (1 - torch.cos(theta))[..., None] * (w_hat @ w_hat))
++
++    V = (I +
++         (1 - torch.cos(theta))[..., None] * w_hat / theta +
++         (theta - torch.sin(theta))[..., None] * (w_hat @ w_hat) / (theta**2))
++
++    t = (V @ v[..., None]).squeeze(-1)
++
++    T = torch.eye(4, device=xi.device).expand(xi.shape[:-1] + (4,4)).clone()
++    T[..., :3, :3] = R
++    T[..., :3, 3] = t
++
++    return T
++
++
++def _update_pose_c2w_camera_frame(rho, theta, c2w):
++    """
++    Depthsplat/ViewCrafter-style: apply SE3 delta in camera (W2C) frame.
++    new_w2c = SE3_exp(tau) @ w2c, return new_c2w = inv(new_w2c).
++    tau = [rho (trans), theta (rot)]; we use se3_exp([theta, rho]) for same mapping.
++    Differentiable clamp: theta norm <= 3, rho norm <= 1 (ViewCrafter).
++    """
++    theta_norm = torch.norm(theta, dim=-1, keepdim=True).clamp(min=1e-8)
++    theta = theta * (3.0 / theta_norm.clamp(min=3.0))
++    rho_norm = torch.norm(rho, dim=-1, keepdim=True).clamp(min=1e-8)
++    rho = rho * (1.0 / rho_norm.clamp(min=1.0))
++    xi = torch.cat([theta, rho], dim=-1)
++    T_delta = se3_exp(xi)
++    w2c = torch.linalg.inv(c2w)
++    new_w2c = T_delta @ w2c
++    new_c2w = torch.linalg.inv(new_w2c)
++    return new_c2w
+ 
+ class Images2LatentScene(nn.Module):
+     def __init__(self, config):
+@@ -259,7 +315,184 @@ class Images2LatentScene(nn.Module):
+         
+         return result
+ 
++    def _compute_rays_from_pose_diff(self, fxfycxcy, c2w, H, W, device):
++        """
++        Differentiable ray generator for pose refinement.
++
++        Args:
++            fxfycxcy: [B, 1, 4]  (fx, fy, cx, cy)
++            c2w:      [B, 1, 4, 4]  refined pose (world-from-camera)
++            H, W:     final image resolution
++        Returns:
++            ray_o: [B, 1, 3, H, W]
++            ray_d: [B, 1, 3, H, W]
++        """
++
++        B, V, _ = fxfycxcy.shape  # V==1 during BA
++
++        fx = fxfycxcy[..., 0].view(B, V, 1, 1)
++        fy = fxfycxcy[..., 1].view(B, V, 1, 1)
++        cx = fxfycxcy[..., 2].view(B, V, 1, 1)
++        cy = fxfycxcy[..., 3].view(B, V, 1, 1)
++
++        # ----------------------------------
++        # 1. pixel grid  (differentiable)
++        # ----------------------------------
++        ys = torch.arange(H, device=device, dtype=torch.float32)
++        xs = torch.arange(W, device=device, dtype=torch.float32)
++        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
++
++        grid_y = grid_y.view(1, 1, H, W)  # [1,1,H,W]
++        grid_x = grid_x.view(1, 1, H, W)
++
++        # ----------------------------------
++        # 2. convert pixels -> camera space rays
++        # ----------------------------------
++        x_cam = (grid_x - cx) / fx
++        y_cam = (grid_y - cy) / fy
++        z_cam = torch.ones_like(x_cam)
++
++        # [B,1,3,H,W]
++        dirs_cam = torch.stack([x_cam, y_cam, z_cam], dim=2)
++
++        # ----------------------------------
++        # 3. camera -> world rotation
++        # ----------------------------------
++        R = c2w[:, :, :3, :3]        # [B,1,3,3]
++        t = c2w[:, :, :3, 3]         # [B,1,3]
++
++        # world directions
++        dirs_world = torch.einsum("b v i j, b v j h w -> b v i h w", R, dirs_cam)
++        dirs_world = torch.nn.functional.normalize(dirs_world, dim=2)
++
++        # ----------------------------------
++        # 4. origin duplicated across image
++        # ----------------------------------
++        ray_o = t.view(B, V, 3, 1, 1).expand(-1, -1, -1, H, W)
++        ray_d = dirs_world
++
++        return ray_o, ray_d
++
++    def refine_pose(
++        self,
++        input,
++        target,
++        view_idx=0,
++        num_iters=100,
++        lr=5e-3,
++        weight_decay=1e-4,
++        mask=None,
++        tto_patience=10,
++        tto_loss_delta=1e-5,
++        # Legacy kwargs accepted but ignored (kept for call-site compatibility)
++        lr_rot=None,
++        lr_trans=None,
++        use_lpips=None,
++    ):
++        """
++        TTO Standard v1: camera-frame SE3 delta (rho, theta), merge each step.
++        Optimizer: Adam(lr=5e-3, weight_decay=1e-4), CosineAnnealingLR(T_max=num_iters, eta_min=1e-4).
++        Loss: masked L1 (torch.abs(pred-gt)*mask).sum() / mask.sum().clamp(min=1).
++        Best-iterate: restore lowest-loss pose at end.
++        mask: [B, V, H, W] or [B, H, W]; 1 = include, 0 = exclude. None = all-ones (unmasked).
++        """
++        device = input.image.device
++        b = input.image.shape[0]
++        base_c2w = target.c2w[:, view_idx].clone().detach()
++
++        rho = torch.zeros(b, 3, device=device, dtype=torch.float32, requires_grad=True)
++        theta = torch.zeros(b, 3, device=device, dtype=torch.float32, requires_grad=True)
++        optimizer = torch.optim.Adam([rho, theta], lr=lr, weight_decay=weight_decay)
++        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
++            optimizer, T_max=num_iters, eta_min=1e-4
++        )
++
++        amp_dtype_str = self.config.training.get("amp_dtype", "fp32")
++        use_amp = self.config.training.get("use_amp", False)
++        amp_dtype_map = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32, "tf32": torch.float32}
++        amp_dtype = amp_dtype_map[amp_dtype_str]
++
++        # Build inclusion mask (1 = include, 0 = exclude)
++        H, W = target.image_h_w
++        if mask is not None:
++            m = mask[:, view_idx] if mask.dim() == 4 else mask
++            m = m.to(device=device, dtype=torch.float32)
++            if m.dim() == 2:
++                m = m.unsqueeze(0)
++            if m.shape[-2:] != (H, W):
++                m = F.interpolate(m.unsqueeze(1).float(), size=(H, W), mode="bilinear", align_corners=False).squeeze(1)
++            mask_loss = (m >= 0.5).float()
++        else:
++            mask_loss = torch.ones(b, H, W, device=device, dtype=torch.float32)
++
++        prev_loss = None
++        patience_counter = 0
++        best_loss = float("inf")
++        best_c2w = base_c2w.clone()
++
++        for it in range(num_iters):
++            optimizer.zero_grad()
++            refined_pose = _update_pose_c2w_camera_frame(rho, theta, base_c2w)
++
++            with autocast(dtype=amp_dtype, enabled=use_amp):
++                ray_o, ray_d = self._compute_rays_from_pose_diff(
++                    fxfycxcy=target.fxfycxcy[:, view_idx : view_idx + 1],
++                    c2w=refined_pose[:, None],
++                    H=input.image.shape[-2],
++                    W=input.image.shape[-1],
++                    device=device,
++                )
++                target_pose_cond = self.get_posed_input(ray_o=ray_o, ray_d=ray_d)
++                bv, v, c, h, w = target_pose_cond.size()
++                pose_tokens = self.target_pose_tokenizer(target_pose_cond)
++                n_patches = pose_tokens.size(1)
++                posed_input = self.get_posed_input(images=input.image, ray_o=input.ray_o, ray_d=input.ray_d)
++                input_tokens = self.image_tokenizer(posed_input)
++                input_tokens = input_tokens.reshape(bv, -1, self.config.model.transformer.d).detach()
++                concat = torch.cat([input_tokens, pose_tokens], dim=1)
++
++                concat = self.transformer_input_layernorm(concat)
++                out = self.pass_layers(concat, gradient_checkpoint=False)
++                _, target_img_tokens = out.split([input_tokens.size(1), n_patches], dim=1)
++                pred = self.image_token_decoder(target_img_tokens)
++                patch = self.config.model.target_pose_tokenizer.patch_size
++                pred = rearrange(
++                    pred, "b (h w) (p1 p2 c) -> b c (h p1) (w p2)",
++                    h=H // patch, w=W // patch, p1=patch, p2=patch, c=3,
++                )
++                target_img = target.image[:, view_idx]
++
++                # Masked L1 loss (TTO Standard v1)
++                m_bc = mask_loss.unsqueeze(1).expand_as(pred)
++                loss = (torch.abs(pred - target_img) * m_bc).sum() / m_bc.sum().clamp(min=1.0)
++
++            loss.backward()
++            optimizer.step()
++            scheduler.step()
++
++            with torch.no_grad():
++                base_c2w = _update_pose_c2w_camera_frame(rho, theta, base_c2w).detach().clone()
++                rho.data.zero_()
++                theta.data.zero_()
++
++            loss_val = loss.item()
++
++            # Best-iterate tracking (TTO Standard v1)
++            if loss_val < best_loss:
++                best_loss = loss_val
++                best_c2w = base_c2w.clone()
++
++            if prev_loss is not None:
++                delta = abs(loss_val - prev_loss)
++                if delta < tto_loss_delta:
++                    patience_counter += 1
++                    if patience_counter >= tto_patience and it >= min(10, num_iters - 1):
++                        break
++                else:
++                    patience_counter = 0
++            prev_loss = loss_val
+ 
++        return best_c2w
+ 
+     @torch.no_grad()
+     def render_video(self, data_batch, traj_type="interpolate", num_frames=60, loop_video=False, order_poses=False):
+diff --git a/model/loss.py b/model/loss.py
+index 52b9b59..342dac9 100644
+--- a/model/loss.py
++++ b/model/loss.py
+@@ -9,6 +9,7 @@ from torchvision.models import vgg19
+ import scipy.io
+ import os
+ from pathlib import Path
++import torch.distributed as dist
+ 
+ 
+ # the perception loss code is modified from https://github.com/zhengqili/Crowdsampling-the-Plenoptic-Function/blob/f5216f312cf82d77f8d20454b5eeb3930324630a/models/networks.py#L1478
+diff --git a/setup.py b/setup.py
+index c0f1c12..deb3b8a 100644
+--- a/setup.py
++++ b/setup.py
+@@ -80,18 +80,45 @@ def init_distributed(seed=42):
+             - is_main_process: Flag to identify the main process
+             - seed: The random seed used for this process
+     """
++    required_env = ("RANK", "WORLD_SIZE", "LOCAL_RANK")
++    missing_env = [key for key in required_env if key not in os.environ]
++
++    if missing_env:
++        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
++        if device.type == "cuda":
++            torch.cuda.set_device(device)
++
++        process_seed = seed
++        torch.manual_seed(process_seed)
++        if torch.cuda.is_available():
++            torch.cuda.manual_seed(process_seed)
++            torch.cuda.manual_seed_all(process_seed)
++        np.random.seed(process_seed)
++        random.seed(process_seed)
++        torch.backends.cudnn.benchmark = True
++
++        return edict({
++            'local_rank': 0,
++            'global_rank': 0,
++            'world_size': 1,
++            'device': device,
++            'is_main_process': True,
++            'seed': process_seed,
++            'distributed': False
++        })
++
+     global_rank = int(os.environ["RANK"])
+     world_size = int(os.environ["WORLD_SIZE"])
+     local_rank = int(os.environ["LOCAL_RANK"])
+-    
++
+     dist.init_process_group(
+         backend="nccl",
+         timeout=datetime.timedelta(seconds=3600)
+     )
+-    
++
+     device = torch.device(f"cuda:{local_rank}")
+     torch.cuda.set_device(device)
+-    
++
+     # Set random seeds
+     # Each process gets a different seed derived from the base seed
+     process_seed = seed + global_rank
+@@ -100,17 +127,18 @@ def init_distributed(seed=42):
+     torch.cuda.manual_seed_all(process_seed) 
+     np.random.seed(process_seed)
+     random.seed(process_seed)
+-    
++
+     # Optional: For better performance
+     torch.backends.cudnn.benchmark = True
+-    
++
+     return edict({
+         'local_rank': local_rank,
+         'global_rank': global_rank,
+         'world_size': world_size,
+         'device': device,
+         'is_main_process': global_rank == 0, 
+-        'seed': process_seed
++        'seed': process_seed,
++        'distributed': True
+     })
+ 
+ 
+diff --git a/utils/data_utils.py b/utils/data_utils.py
+index cda1d41..0205df4 100644
+--- a/utils/data_utils.py
++++ b/utils/data_utils.py
+@@ -94,8 +94,23 @@ class ProcessData(nn.Module):
+ 
+         Returns:
+             tuple: (input_dict, target_dict), both as EasyDict objects.
+-
+         """
++        context_index = data_batch.get("context_index")
++        target_index = data_batch.get("target_index")
++
++        if (
++            isinstance(context_index, torch.Tensor) 
++            and isinstance(target_index, torch.Tensor)
++            and context_index.numel() > 0 
++            and target_index.numel() > 0
++        ):
++            return self._fetch_views_with_explicit_indices(
++                data_batch,
++                context_index,
++                target_index,
++                has_target_image=has_target_image,
++            )
++
+         # randomize input views if dynamic_input_view_num is True and not in inference mode
+         if (self.config.training.get("dynamic_input_view_num", False) 
+             and (not self.config.inference.get("if_inference", False))):
+@@ -153,6 +168,63 @@ class ProcessData(nn.Module):
+ 
+ 
+     
++    def _fetch_views_with_explicit_indices(
++        self,
++        data_batch,
++        context_index,
++        target_index,
++        has_target_image=True,
++    ):
++        """
++        Use the provided context/target indices from the data batch instead of resampling.
++        """
++        if context_index.dim() == 1:
++            context_index = context_index.unsqueeze(0)
++        if target_index.dim() == 1:
++            target_index = target_index.unsqueeze(0)
++
++        context_index = context_index.long()
++        target_index = target_index.long()
++
++        input_dict, target_dict = {}, {}
++        height, width = data_batch["image"].shape[3], data_batch["image"].shape[4]
++
++        def select_views(value, indices):
++            if indices.numel() == 0:
++                return value[:, :0, ...]
++            indices = indices.to(value.device)
++            batch_idx = torch.arange(value.size(0), device=value.device).unsqueeze(1)
++            return value[batch_idx, indices]
++
++        for key, value in data_batch.items():
++            if key in {"context_index", "target_index"}:
++                continue
++
++            if key == "scene_name":
++                input_dict[key] = value
++                target_dict[key] = value
++                continue
++
++            if not isinstance(value, torch.Tensor):
++                input_dict[key] = value
++                target_dict[key] = value
++                continue
++
++            input_dict[key] = select_views(value, context_index)
++
++            if key == "image" and not has_target_image:
++                continue
++
++            target_dict[key] = select_views(value, target_index)
++
++        input_dict["image_h_w"] = (height, width)
++        target_dict["image_h_w"] = (height, width)
++
++        input_dict["context_index"] = context_index
++        target_dict["target_index"] = target_index
++
++        return edict(input_dict), edict(target_dict)
++
+     @torch.no_grad()
+     def forward(self, data_batch, has_target_image=True, target_has_input=True, compute_rays=True):
+         """
+diff --git a/utils/metric_utils.py b/utils/metric_utils.py
+index 97d8f96..f23efee 100644
+--- a/utils/metric_utils.py
++++ b/utils/metric_utils.py
+@@ -1,163 +1,65 @@
+ import torch
+-from torch import Tensor
+-from jaxtyping import Float
+-from einops import reduce, rearrange
+-from skimage.metrics import structural_similarity
+-import functools
++import torch.nn.functional as F
++from einops import rearrange
+ import os
+ from PIL import Image
+ from utils import data_utils
+ import numpy as np
+ from easydict import EasyDict as edict
+-import json
+ from rich import print
+ 
+-import warnings
+-# Suppress warnings for LPIPS loss loading
+-warnings.filterwarnings("ignore", category=UserWarning, message="The parameter 'pretrained' is deprecated since 0.13")
+-warnings.filterwarnings("ignore", category=UserWarning, message="Arguments other than a weight enum.*")
+-
+-@torch.no_grad()
+-def compute_psnr(
+-    ground_truth: Float[Tensor, "batch channel height width"],
+-    predicted: Float[Tensor, "batch channel height width"],
+-) -> Float[Tensor, "batch"]:
+-    """
+-    Compute Peak Signal-to-Noise Ratio between ground truth and predicted images.
+-    
+-    Args:
+-        ground_truth: Images with shape [batch, channel, height, width], values in [0, 1]
+-        predicted: Images with shape [batch, channel, height, width], values in [0, 1]
+-        
+-    Returns:
+-        PSNR values for each image in the batch
+-    """
+-    ground_truth = torch.clamp(ground_truth, 0, 1)
+-    predicted = torch.clamp(predicted, 0, 1)
+-    mse = reduce((ground_truth - predicted) ** 2, "b c h w -> b", "mean")
+-    return -10 * torch.log10(mse) 
+-
+-
+-
+-@functools.lru_cache(maxsize=None)
+-def get_lpips_model(net_type="vgg", device="cuda"):
+-    from lpips import LPIPS
+-    return LPIPS(net=net_type).to(device)
+-
+-@torch.no_grad()
+-def compute_lpips(
+-    ground_truth: Float[Tensor, "batch channel height width"],
+-    predicted: Float[Tensor, "batch channel height width"],
+-    normalize: bool = True,
+-) -> Float[Tensor, "batch"]:
+-    """
+-    Compute Learned Perceptual Image Patch Similarity between images.
+-    
+-    Args:
+-        ground_truth: Images with shape [batch, channel, height, width]
+-        predicted: Images with shape [batch, channel, height, width]
+-        The value range is [0, 1] when we have set the normalize flag to True.
+-        It will be [-1, 1] when the normalize flag is set to False.
+-    Returns:
+-        LPIPS values for each image in the batch (lower is better)
+-    """
+-
+-    _lpips_fn = get_lpips_model(device=predicted.device)
+-    batch_size = 10  # Process in batches to save memory
+-    values = [
+-        _lpips_fn(
+-            ground_truth[i : i + batch_size],
+-            predicted[i : i + batch_size],
+-            normalize=normalize,
+-        )
+-        for i in range(0, ground_truth.shape[0], batch_size)
+-    ]
+-    return torch.cat(values, dim=0).squeeze()
+-
+-
+-
+-@torch.no_grad()
+-def compute_ssim(
+-    ground_truth: Float[Tensor, "batch channel height width"],
+-    predicted: Float[Tensor, "batch channel height width"],
+-) -> Float[Tensor, " batch"]:
+-    """
+-    Compute Structural Similarity Index between images.
+-    
+-    Args:
+-        ground_truth: Images with shape [batch, channel, height, width], values in [0, 1]
+-        predicted: Images with shape [batch, channel, height, width], values in [0, 1]
+-        
+-    Returns:
+-        SSIM values for each image in the batch (higher is better)
+-    """
+-    ssim_values= []
+-    
+-    for gt, pred in zip(ground_truth, predicted):
+-        # Move to CPU and convert to numpy
+-        gt_np = gt.detach().cpu().numpy()
+-        pred_np = pred.detach().cpu().numpy()
+-        
+-        # Calculate SSIM
+-        ssim = structural_similarity(
+-            gt_np,
+-            pred_np,
+-            win_size=11,
+-            gaussian_weights=True,
+-            channel_axis=0,
+-            data_range=1.0,
+-        )
+-        ssim_values.append(ssim)
+-    
+-    # Convert back to tensor on the same device as input
+-    return torch.tensor(ssim_values, dtype=predicted.dtype, device=predicted.device)
+-
+-
+ 
+ @torch.no_grad()
+ def export_results(
+     result: edict,
+-    out_dir: str, 
+-    compute_metrics: bool = False
++    out_dir: str,
++    compute_metrics: bool = False,
++    use_mask_for_metrics: bool = False,
++    dataset_subdir: str = "",
++    min_covisible_ratio: float = 0.05,
+ ):
+     """
+-    Save results including images and optional metrics and videos.
+-    
+-    Args:
+-        result: EasyDict containing input, target, and rendered images, and optionally video frames
+-        out_dir: Directory to save the evaluation results
+-        compute_metrics: Whether to compute and save metrics
++    Save results in the canonical unifi layout:
++        <out_dir>/<scene_name>/{gt,renders[,mask]}/{idx:06d}.png
++
++    ``dataset_subdir`` is accepted for call-site compatibility but is ignored —
++    the caller's ``out_dir`` already encodes the dataset, so prepending it again
++    produces a redundant ``<dataset>/<dataset>/`` segment.
++
++    Image-quality metric computation (PSNR/SSIM/LPIPS) has been removed from this baseline;
++    `compute_metrics` is accepted for call-site compatibility but is ignored. Score the saved
++    renders/gt frames with the canonical metrics_unifi.py instead (renders/ is the canonical
++    name; metrics_unifi.py accepts ``pred/`` as a legacy alias).
++    Prediction is resized to GT size when shapes differ (align to GT/original).
+     """
+     os.makedirs(out_dir, exist_ok=True)
+-    
++
+     input_data, target_data = result.input, result.target
+-    
++    # Save masks whenever the dataloader produced them. ``use_mask_for_metrics``
++    # is preserved as an argument for call-site compatibility but no longer
++    # gates mask saving — metrics_unifi.py picks up ``mask/`` only with
++    # ``--use_eval_mask``, so writing it unconditionally is harmless and keeps
++    # the on-disk layout canonical.
++    _ = use_mask_for_metrics
++    masks = getattr(target_data, "mask", None)
++
+     for batch_idx in range(input_data.image.size(0)):
+-        uid = input_data.index[batch_idx, 0, -1].item()
+         scene_name = input_data.scene_name[batch_idx]
+-        sample_dir = os.path.join(out_dir, f"{uid:06d}")
++        if isinstance(scene_name, bytes):
++            scene_name = scene_name.decode("utf-8")
++        # Save under out_dir / scene_name (out_dir already encodes the dataset).
++        _ = dataset_subdir
++        sample_dir = os.path.join(out_dir, scene_name)
+         os.makedirs(sample_dir, exist_ok=True)
+-        
+-        # Get target view indices
+-        target_indices = target_data.index[batch_idx, :, 0].cpu().numpy()
+-        
+-        # Save images
+-        _save_images(result, batch_idx, sample_dir)
+-        
+-        # Compute and save metrics if requested
+-        if compute_metrics:
+-            _save_metrics(
+-                target_data.image[batch_idx],
+-                result.render[batch_idx],
+-                target_indices,
+-                sample_dir,
+-                scene_name
+-            )
+-        
+-        # Save video if available
++
++        _save_images(
++            result, batch_idx, sample_dir, masks=masks,
++        )
++
+         if hasattr(result, "video_rendering"):
+             _save_video(result.video_rendering[batch_idx], sample_dir)
+ 
++
+ def visualize_intermediate_results(out_dir, result):
+     os.makedirs(out_dir, exist_ok=True)
+ 
+@@ -172,7 +74,7 @@ def visualize_intermediate_results(out_dir, result):
+         visualized_image = torch.cat((target_image, rendered_image), dim=3).detach().cpu()
+         visualized_image = rearrange(visualized_image, "(b v) c h (m w) -> (b h) (v m w) c", v=v, m=2)
+         visualized_image = (visualized_image.numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
+-        
++
+         uids = [target.index[b, 0, -1].item() for b in range(target.index.size(0))]
+ 
+         uid_based_filename = f"{uids[0]:08}_{uids[-1]:08}"
+@@ -185,63 +87,76 @@ def visualize_intermediate_results(out_dir, result):
+ 
+     input_uids = [input.index[b, 0, -1].item() for b in range(input.index.size(0))]
+     input_uid_based_filename = f"{input_uids[0]:08}_{input_uids[-1]:08}"
+-    
++
+     # Create a grid of input images
+     b, v, c, h, w = input.image.size()
+     input_images = input.image.reshape(b * v, c, h, w).detach().cpu()
+     input_grid = rearrange(input_images, "(b v) c h w -> (b h) (v w) c", v=v)
+     input_grid = (input_grid.numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
+-    
++
+     # Save the input image grid
+     Image.fromarray(input_grid).save(
+         os.path.join(out_dir, f"input_{input_uid_based_filename}.jpg")
+     )
+ 
+ 
+-def _save_images(result, batch_idx, out_dir):
+-    """Save visualization images."""
+-    # Save input image
++def _save_images(result, batch_idx, out_dir, masks=None):
++    """Save per-frame images under out_dir (scene folder) in canonical unifi layout:
++        <out_dir>/gt/{idx:06d}.png
++        <out_dir>/renders/{idx:06d}.png
++        <out_dir>/mask/{idx:06d}.png   (only when ``masks`` is provided)
++    Prediction is resized to GT size when shapes differ (save at GT/original resolution).
++    """
++    target_images = result.target.image[batch_idx]   # [v, 3, H, W]
++    render_images = result.render[batch_idx]         # [v, 3, h, w]
++    gt_h, gt_w = target_images.shape[-2], target_images.shape[-1]
++    target_indices = result.target.index[batch_idx, :, 0].cpu().numpy()
++
++    # Resize prediction to GT size when different (align to GT for comparison/save)
++    if render_images.shape[-2:] != (gt_h, gt_w):
++        render_resized = []
++        for v in range(render_images.shape[0]):
++            r = F.interpolate(
++                render_images[v : v + 1],
++                size=(gt_h, gt_w),
++                mode="bicubic",
++                align_corners=True,
++            )
++            render_resized.append(r[0])
++        render_images = torch.stack(render_resized, dim=0)
++
++    # Save input (context) view(s) as single image (not a per-frame artifact;
++    # kept at scene root for HTML viewers / quick visual inspection).
+     input_img = result.input.image[batch_idx]
+     input_img = rearrange(input_img, "v c h w -> h (v w) c")
+-    input_img = (input_img.cpu().numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
++    input_img = (input_img.float().cpu().numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
+     Image.fromarray(input_img).save(os.path.join(out_dir, "input.png"))
+ 
+-    # Save GT vs prediction side-by-side
+-    comparison = torch.cat(
+-        (result.target.image[batch_idx], result.render[batch_idx]), 
+-        dim=2
+-    ).detach().cpu()
+-    comparison = rearrange(comparison, "v c h w -> h (v w) c")
+-    comparison = (comparison.numpy() * 255.0).clip(0.0, 255.0).astype(np.uint8)
+-    Image.fromarray(comparison).save(os.path.join(out_dir, "gt_vs_pred.png"))
+-    
+-
+-def _save_metrics(target, prediction, view_indices, out_dir, scene_name):
+-    target = target.to(torch.float32)
+-    prediction = prediction.to(torch.float32)
+-    
+-    psnr_values = compute_psnr(target, prediction)
+-    lpips_values = compute_lpips(target, prediction)
+-    ssim_values = compute_ssim(target, prediction)
+-
+-    metrics = {
+-        "summary": {
+-            "scene_name": scene_name,
+-            "psnr": float(psnr_values.mean()),
+-            "lpips": float(lpips_values.mean()),
+-            "ssim": float(ssim_values.mean())
+-        },
+-        "per_view": []
+-    }
+-    
+-    for i, view_idx in enumerate(view_indices):
+-        metrics["per_view"].append({
+-            "view": int(view_idx), "psnr": float(psnr_values[i]), "lpips": float(lpips_values[i]), "ssim": float(ssim_values[i])
+-        })
+-    
+-    # Save metrics to a single JSON file
+-    with open(os.path.join(out_dir, "metrics.json"), "w") as f:
+-        json.dump(metrics, f, indent=2)
++    gt_dir = os.path.join(out_dir, "gt")
++    renders_dir = os.path.join(out_dir, "renders")
++    os.makedirs(gt_dir, exist_ok=True)
++    os.makedirs(renders_dir, exist_ok=True)
++    mask_dir = None
++    if masks is not None:
++        mask_dir = os.path.join(out_dir, "mask")
++        os.makedirs(mask_dir, exist_ok=True)
++        target_masks = masks[batch_idx]  # [v, H, W] or [v, 1, H, W]
++
++    # Save each frame separately into the canonical subdirs.
++    for vi, idx in enumerate(target_indices):
++        idx = int(idx)
++        gt_v = target_images[vi].clamp(0.0, 1.0).float().cpu().numpy()
++        pred_v = render_images[vi].clamp(0.0, 1.0).float().cpu().numpy()
++        gt_v = (np.transpose(gt_v, (1, 2, 0)) * 255.0).clip(0, 255).astype(np.uint8)
++        pred_v = (np.transpose(pred_v, (1, 2, 0)) * 255.0).clip(0, 255).astype(np.uint8)
++        Image.fromarray(pred_v).save(os.path.join(renders_dir, f"{idx:06d}.png"))
++        Image.fromarray(gt_v).save(os.path.join(gt_dir, f"{idx:06d}.png"))
++        if mask_dir is not None:
++            mask_v = target_masks[vi].float().cpu().numpy()
++            if mask_v.ndim == 3:
++                mask_v = mask_v[0]
++            mask_v = (mask_v.clip(0.0, 1.0) * 255.0).astype(np.uint8)
++            Image.fromarray(mask_v, mode="L").save(os.path.join(mask_dir, f"{idx:06d}.png"))
+ 
+ 
+ def _save_video(frames, out_dir):
+@@ -252,67 +167,16 @@ def _save_video(frames, out_dir):
+     frames = np.ascontiguousarray(np.array(frames.to(torch.float32)))
+     frames = rearrange(frames, "v c h w -> v h w c")
+     data_utils.create_video_from_frames(
+-        frames, 
+-        f"{out_dir}/rendered_video.mp4", 
++        frames,
++        f"{out_dir}/rendered_video.mp4",
+         framerate=30
+     )
+ 
+ 
+ def summarize_evaluation(evaluation_folder):
+-    # Find and sort all valid subfolders
+-    subfolders = sorted(
+-        [
+-            os.path.join(evaluation_folder, dirname)
+-            for dirname in os.listdir(evaluation_folder)
+-            if os.path.isdir(os.path.join(evaluation_folder, dirname))
+-        ],
+-        key=lambda x: int(os.path.basename(x)) if os.path.basename(x).isdigit() else os.path.basename(x)
++    """No-op: image-quality metric aggregation has been removed from this baseline.
++    Score the saved pred/GT frames with the canonical metrics_unifi.py instead."""
++    print(
++        f"[metric_utils] summarize_evaluation is a no-op (native metrics removed); "
++        f"score {evaluation_folder} with metrics_unifi.py."
+     )
+-
+-    metrics = {}
+-    valid_subfolders = []
+-    
+-    for subfolder in subfolders:
+-        json_path = os.path.join(subfolder, "metrics.json")
+-        if not os.path.exists(json_path):
+-            print(f"!!! Metrics file not found in {subfolder}, skipping...")
+-            continue
+-            
+-        valid_subfolders.append(subfolder)
+-        
+-        with open(json_path, "r") as f:
+-            try:
+-                data = json.load(f)
+-                # Extract summary metrics
+-                for metric_name, metric_value in data["summary"].items():
+-                    if metric_name == "scene_name":
+-                        continue
+-                    metrics.setdefault(metric_name, []).append(metric_value)
+-            except (json.JSONDecodeError, KeyError) as e:
+-                print(f"Error reading metrics from {json_path}: {e}")
+-
+-    if not valid_subfolders:
+-        print(f"No valid metrics files found in {evaluation_folder}")
+-        return
+-
+-    csv_file = os.path.join(evaluation_folder, "summary.csv")
+-    with open(csv_file, "w") as f:
+-        header = ["Index"] + list(metrics.keys())
+-        f.write(",".join(header) + "\n")
+-        
+-        for i, subfolder in enumerate(valid_subfolders):
+-            basename = os.path.basename(subfolder)
+-            values = [str(metric_values[i]) for metric_values in metrics.values()]
+-            f.write(f"{basename},{','.join(values)}\n")
+-        
+-        f.write("\n")
+-        
+-        averages = [str(sum(values) / len(values)) for values in metrics.values()]
+-        f.write(f"average,{','.join(averages)}\n")
+-    
+-    print(f"Summary written to {csv_file}")
+-    print(f"Average: {','.join(averages)}")
+-
+-    # export average metrics to a text file
+-    with open(os.path.join(evaluation_folder, "average_metrics.txt"), "w") as f:
+-        f.write(f"Average: {','.join(averages)}\n")

@@ -1,0 +1,62 @@
+diff --git a/Lyra-1/cosmos_predict1/diffusion/inference/gen3c_single_image_sdg.py b/Lyra-1/cosmos_predict1/diffusion/inference/gen3c_single_image_sdg.py
+index 33ddb22..ac1bb54 100644
+--- a/Lyra-1/cosmos_predict1/diffusion/inference/gen3c_single_image_sdg.py
++++ b/Lyra-1/cosmos_predict1/diffusion/inference/gen3c_single_image_sdg.py
+@@ -119,6 +119,14 @@ def create_parser() -> argparse.ArgumentParser:
+         default=1.0,
+         help="Multiply multi trajectory setup with movement distance factor (larger means more movement but potentially more artifacts)",
+     )
++    parser.add_argument(
++        "--traj-only",
++        type=int,
++        default=None,
++        dest="traj_only",
++        help="If set, generate ONLY this multi-trajectory index (0-5); used to fan out the "
++        "6 independent trajectories as parallel single-GPU jobs. Env LYRA_TRAJ_IDX also honored.",
++    )
+     return parser
+ 
+ def parse_arguments() -> argparse.Namespace:
+@@ -576,9 +584,22 @@ def demo_multi_trajectory(args):
+         "zoom_in": {"traj_idx": 4, "movement_distance_range": [0.3, 0.4]},
+         "clockwise": {"traj_idx": 5, "movement_distance_range": [0.4, 0.6]},
+     }
++    # Optionally restrict to a single trajectory index for parallel fan-out.
++    traj_only = args.traj_only
++    if traj_only is None and os.environ.get("LYRA_TRAJ_IDX") is not None:
++        traj_only = int(os.environ["LYRA_TRAJ_IDX"])
++    base_seed = args.seed
+     # Generate for each trajectory independently
+     for traj, traj_dict in trajectories.items():
+-        args.video_save_folder = os.path.join(video_save_folder, str(traj_dict["traj_idx"]))
++        traj_idx = traj_dict["traj_idx"]
++        if traj_only is not None and traj_idx != traj_only:
++            continue
++        # Deterministic per-trajectory seed so a single-trajectory job produces the
++        # same output as that trajectory within a full sequential run (the loop is
++        # otherwise stateless across trajectories).
++        random.seed(base_seed + traj_idx)
++        args.seed = base_seed + traj_idx
++        args.video_save_folder = os.path.join(video_save_folder, str(traj_idx))
+         args.trajectory = traj
+         args.movement_distance = random.uniform(
+             traj_dict["movement_distance_range"][0],
+diff --git a/Lyra-1/src/models/data/provider.py b/Lyra-1/src/models/data/provider.py
+index efa46fb..bad446c 100644
+--- a/Lyra-1/src/models/data/provider.py
++++ b/Lyra-1/src/models/data/provider.py
+@@ -38,6 +38,14 @@ class Provider(Dataset):
+         dataset_kwargs = dataset_registry[dataset_name]['kwargs']
+         dataset_kwargs = deepcopy(dataset_kwargs)
+ 
++        # Parallel-safe per-scene override: an ABSOLUTE root_path from LYRA_DATASET_ROOT
++        # lets N decodes run concurrently without sharing the hardcoded relative
++        # assets/demo/static/... symlink in the single upstream checkout (which they
++        # otherwise clobber -> dataloader not-found loop).
++        _lyra_root_override = os.environ.get("LYRA_DATASET_ROOT")
++        if _lyra_root_override:
++            dataset_kwargs["root_path"] = _lyra_root_override
++
+         # Set dataset parameters
+         for key, default in dataset_registry['default'].items():
+             setattr(self, key, dataset_kwargs.pop(key, default))

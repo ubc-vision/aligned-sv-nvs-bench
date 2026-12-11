@@ -1,0 +1,79 @@
+# Environment for src/method (3DGS training + test-view eval). Separate from the
+# data-build env in the repo-root environment.yml: this code needs numpy<2.
+# Every version matches the env that produced the paper's "Ours" renders, reduced to
+# what src/method imports. Two steps follow this file (docs/method.md): numpy is
+# forced to 1.26.4, and two CUDA extensions are built.
+name: aligned-bench-method
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11.14
+  # Toolchain for the CUDA extensions (gsplat, fused-ssim), matching the
+  # cu128 torch wheels. CUDA 12.8 is the first release with sm_120 (RTX 50xx).
+  - c-compiler=1.2.0
+  - cxx-compiler=1.2.0
+  - nvidia/label/cuda-12.8.0::cuda=12.8.0
+  - pip
+  - pip:
+      # CUDA 12.8 wheels.
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.9.1
+      - torchvision==0.24.1
+      - scipy==1.17.0
+      - opencv-python==4.13.0.90
+      - imageio==2.37.2
+      - imageio-ffmpeg==0.6.0
+      - pillow==11.3.0
+      - matplotlib==3.10.8
+      - scikit-learn==1.8.0
+      - plyfile==1.1.3
+      - tqdm==4.67.1
+      - tyro==1.0.5
+      - pyyaml==6.0.3
+      - tensorboard==2.20.0
+      - torchmetrics==1.8.2
+      - lpips==0.1.4
+      - typing_extensions==4.15.0
+      # LightGlue (PnP matching); kornia is one of its requirements.
+      - kornia==0.8.2
+      - kornia_rs==0.1.10
+      - lightglue @ git+https://github.com/cvg/LightGlue.git@edb2b838efb2ecfe3f88097c5fad9887d95aedad
+      # Pure-Python COLMAP reader that provides SceneManager (not the PyPI pycolmap).
+      - pycolmap @ git+https://github.com/jensenz-sai/pycolmap.git@543266bc316df2fe407b3a33d454b310b1641042
+      # Requirements of the CUDA extensions, which are installed with --no-deps
+      # (gsplat: ninja, jaxtyping, rich).
+      - ninja==1.13.0
+      - jaxtyping==0.3.6
+      - wadler-lindig==0.1.7
+      - rich==14.3.1
+      - markdown-it-py==4.0.0
+      - mdurl==0.1.2
+      - Pygments==2.19.2
+      # Transitive dependencies, pinned to the paper env. torch==2.9.1 fixes the
+      # nvidia-* and triton versions itself.
+      - absl-py==2.3.1
+      - contourpy==1.3.3
+      - cycler==0.12.1
+      - docstring_parser==0.17.0
+      - filelock==3.20.3
+      - fonttools==4.61.1
+      - fsspec==2026.1.0
+      - grpcio==1.76.0
+      - Jinja2==3.1.6
+      - joblib==1.5.3
+      - kiwisolver==1.4.9
+      - lightning-utilities==0.15.2
+      - Markdown==3.10.1
+      - MarkupSafe==3.0.3
+      - mpmath==1.3.0
+      - networkx==3.6.1
+      - packaging==26.0
+      - protobuf==3.20.3
+      - pyparsing==3.3.2
+      - python-dateutil==2.8.2
+      - six==1.17.0
+      - sympy==1.14.0
+      - tensorboard-data-server==0.7.2
+      - threadpoolctl==3.6.0
+      - typeguard==4.4.4
+      - Werkzeug==3.1.5

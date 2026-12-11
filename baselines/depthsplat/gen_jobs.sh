@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# Write one SLURM array script for the DepthSplat baseline: one task per (cell, dataset, scene).
+#
+#   bash baselines/depthsplat/gen_jobs.sh --env PREFIX [--cell CELL ...] [--dataset D ...]
+#        [--scene S] [--packs DIR] [--results DIR] [--partition P] [--gres G] [--time T]
+#        [--account A] [--output FILE]
+#
+# Cells (paper Table 1 native, Table 2 square):
+#   masked_pnp_tto_native   "Our eval. protocol"     score with --use_eval_mask
+#   unmasked_tto_native     "Test-time optim. only"  score without --use_eval_mask
+#   masked_pnp_tto_square   "Our eval. protocol"     score with --use_eval_mask
+#   unmasked_tto_square     "Test-time optim. only"  score without --use_eval_mask
+#
+# Needs the .torch packs from make_packs.sh (default assets/data/torch).
+# Renders -> <results>/<cell>/<dataset>/<scene>/{gt,renders,mask}/  (default results/baselines/depthsplat)
+# Logs    -> <results>/_logs/
+# Submit the printed script with sbatch. Nothing is scored here; see README.md.
+set -euo pipefail
+
+NAME=depthsplat
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+
+ENV_PREFIX=""
+CELLS=(masked_pnp_tto_native unmasked_tto_native masked_pnp_tto_square unmasked_tto_square)
+DATASETS=(re10k re10k-viewcrafter tnt-viewcrafter dl3dv10 dtu)
+SCENE=""
+PACKS="$REPO_ROOT/assets/data/torch"
+RESULTS="$REPO_ROOT/results/baselines/$NAME"
+PARTITION=ubcml,snubfin
+GRES=gpu:1
+TIME=2:00:00
+ACCOUNT=""
+OUTPUT="$REPO_ROOT/run_baseline_$NAME.sh"
+
+list() { local -n arr=$1; shift; arr=(); while [[ $# -gt 0 && "$1" != --* ]]; do arr+=("$1"); shift; done; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env) ENV_PREFIX="$2"; shift 2 ;;
+    --cell) shift; list CELLS "$@"; shift ${#CELLS[@]} ;;
+    --dataset) shift; list DATASETS "$@"; shift ${#DATASETS[@]} ;;
+    --scene) SCENE="$2"; shift 2 ;;
+    --packs) PACKS="$2"; shift 2 ;;
+    --results) RESULTS="$2"; shift 2 ;;
+    --partition) PARTITION="$2"; shift 2 ;;
+    --gres) GRES="$2"; shift 2 ;;
+    --time) TIME="$2"; shift 2 ;;
+    --account) ACCOUNT="$2"; shift 2 ;;
+    --output) OUTPUT="$2"; shift 2 ;;
+    *) echo "unknown arg $1" >&2; exit 1 ;;
+  esac
+done
+[[ -n "$ENV_PREFIX" ]] || { echo "--env PREFIX is required (see env/setup_env.sh)" >&2; exit 1; }
+ENV_PREFIX="$(cd "$ENV_PREFIX" && pwd)"
+PACKS="$(cd "$PACKS" && pwd)"
+mkdir -p "$RESULTS/_logs"
+RESULTS="$(cd "$RESULTS" && pwd)"
+CKPT="$REPO_ROOT/assets/pretrained/depthsplat"
+
+# Render size of the native cells, per dataset (paper jobs: +test.target_shape).
+native_target() {
+  case "$1" in
+    re10k) echo "[360,640]" ;;
+    re10k-viewcrafter|dl3dv10) echo "[540,960]" ;;
+    dtu) echo "[512,640]" ;;
+    tnt-viewcrafter) echo "[576,1024]" ;;
+    *) echo "unknown dataset $1" >&2; return 1 ;;
+  esac
+}
+
+# Flags that define each paper cell, as in the paper's job scripts. Native: the base model
+# at 448x768, renders resized to the dataset's native size. Square: the large re10k model at
+# a 256x256 centre crop.
+cell_flags() {
+  local cell=$1 dataset=$2 shape
+  case "$cell" in
+    *_native) shape="experiment=custom_base dataset.image_shape=[448,768] +test.target_shape=$(native_target "$dataset") checkpointing.pretrained_model=$CKPT/depthsplat-gs-base-re10kdl3dv-448x768-randview2-6-f8ddd845.pth" ;;
+    *_square) shape="experiment=custom dataset.image_shape=[256,256] checkpointing.pretrained_model=$CKPT/depthsplat-gs-large-re10k-256x256-view2-e0f0f27a.pth" ;;
+    *) echo "unknown cell $cell" >&2; return 1 ;;
+  esac
+  case "$cell" in
+    masked_pnp_tto_*) echo "$shape test.use_pnp_refine=true test.use_covisible_mask=true test.use_tto=true" ;;
+    unmasked_tto_*)   echo "$shape test.use_pnp_refine=false test.use_covisible_mask=false test.use_tto=true" ;;
+    *) echo "unknown cell $cell" >&2; return 1 ;;
+  esac
+}
+
+CMDS=()
+for cell in "${CELLS[@]}"; do
+  for dataset in "${DATASETS[@]}"; do
+    flags="$(cell_flags "$cell" "$dataset")"
+    [[ -f "$PACKS/$dataset/test/index.json" ]] || { echo "no packs for $dataset in $PACKS (run make_packs.sh)" >&2; exit 1; }
+    for split_json in "$REPO_ROOT/assets/splits/$dataset"/*.json; do
+      scene="$(basename "$split_json" .json)"
+      [[ -n "$SCENE" && "$scene" != "$SCENE" ]] && continue
+      CMDS+=("\"$ENV_PREFIX/bin/python\" -m src.main mode=test $flags \
+dataset.roots=[\"$PACKS/$dataset\"] \"dataset.overfit_to_scene=\\\"$scene\\\"\" \
+output_dir=\"$RESULTS/$cell/$dataset\" \
+test.compute_scores=false test.save_image=true test.save_video=false")
+    done
+  done
+done
+[[ ${#CMDS[@]} -gt 0 ]] || { echo "no scene matched" >&2; exit 1; }
+
+{
+  echo "#!/usr/bin/env bash"
+  echo "#SBATCH --job-name=$NAME"
+  echo "#SBATCH --partition=$PARTITION"
+  echo "#SBATCH --time=$TIME"
+  echo "#SBATCH --cpus-per-task=4"
+  echo "#SBATCH --mem=32G"
+  echo "#SBATCH --gres=$GRES"
+  echo "#SBATCH --array=0-$((${#CMDS[@]} - 1))"
+  [[ -n "$ACCOUNT" ]] && echo "#SBATCH --account=$ACCOUNT"
+  echo "#SBATCH --output=$RESULTS/_logs/%x_%A_%a.log"
+  echo "# Generated by baselines/$NAME/gen_jobs.sh: ${#CMDS[@]} tasks, cells: ${CELLS[*]}"
+  echo "set -euo pipefail"
+  echo "export TORCH_HOME=\"$REPO_ROOT/assets/pretrained/torch_hub\""
+  echo "export HF_HUB_OFFLINE=1"
+  echo "export PYTHONUNBUFFERED=1"
+  echo "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+  echo "export JAXTYPING_DISABLE=1"
+  echo "cd \"$HERE/upstream/depthsplat\""
+  echo "CMDS=("
+  for c in "${CMDS[@]}"; do printf "  '%s'\n" "$c"; done
+  echo ")"
+  echo 'echo "[task ${SLURM_ARRAY_TASK_ID}] $(date) on ${SLURMD_NODENAME}: ${CMDS[$SLURM_ARRAY_TASK_ID]}"'
+  echo 'eval "${CMDS[$SLURM_ARRAY_TASK_ID]}"'
+  echo 'echo "[task ${SLURM_ARRAY_TASK_ID}] $(date) done"'
+} > "$OUTPUT"
+echo "wrote $OUTPUT (${#CMDS[@]} tasks); submit with: sbatch $OUTPUT"
