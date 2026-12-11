@@ -1,0 +1,13 @@
+method,res,alignment,psnr,ssim,lpips
+Flash3D,native,tto,12.5295,0.5909,0.3905
+Flash3D,native,ours,20.9333,0.8712,0.1778
+Lyra,native,tto,19.1546,0.7991,0.2195
+Lyra,native,ours,20.5893,0.8434,0.1983
+SHARP,native,tto,19.1500,0.8060,0.1994
+SHARP,native,ours,21.9308,0.8871,0.1626
+AnySplat,native,tto,9.8915,0.5538,0.5312
+AnySplat,native,ours,21.5604,0.8771,0.1889
+DepthSplat,native,tto,13.0591,0.5870,0.4405
+DepthSplat,native,ours,17.8916,0.6865,0.2564
+Ours,native,tto,17.5180,0.7223,0.2990
+Ours,native,ours,22.6625,0.8753,0.2105
