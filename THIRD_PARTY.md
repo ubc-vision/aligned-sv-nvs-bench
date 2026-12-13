@@ -2,8 +2,8 @@
 
 Our code is released under Apache 2.0 (`LICENSE`), except for the files listed with another
 license under [Code included in this repository](#code-included-in-this-repository):
-`src/data/utils/dust3r_image.py`, everything in `baselines/lvsm/`, and the rasterizer patches
-in `scripts/baselines/rasterizers/`. Code, model weights and datasets from third parties keep
+`src/data/utils/dust3r_image.py`, everything in `baselines/lvsm/`, the rasterizer patches
+in `scripts/baselines/rasterizers/`, and the `extern/dust3r/` hunk of the ViewCrafter patch. Code, model weights and datasets from third parties keep
 their own licenses, listed below. Several of them are **non-commercial**, and the default
 data pipeline needs some of them, so the pipeline as a whole can only be used for
 non-commercial research.
@@ -22,6 +22,7 @@ listed. They keep their own licenses.
 | `src/method/` (`train.py`, `config.py`, `model.py`, `utils.py`, `datasets/`) | Derived from gsplat `examples/` (nerfstudio) | Apache 2.0 |
 | `baselines/lvsm/` (all files, including its patch) | Our port of LVSM | **CC BY-NC-SA 4.0**, as LVSM itself ([`baselines/lvsm/LICENSE.md`](baselines/lvsm/LICENSE.md)). Excluded from this repository's Apache 2.0 license |
 | `baselines/<name>/patches/*.patch` (other baselines) | Our changes to the pinned upstream, with three lines of upstream context per hunk | Our changes: Apache 2.0. Once applied, the patched upstream files remain under the upstream license (table below) |
+| `extern/dust3r/dust3r/utils/image.py` hunk of `baselines/viewcrafter/patches/0001-viewcrafter.patch` | Our edit to DUSt3R's `center_crop_pil_image` as bundled in ViewCrafter (Naver); the hunk also carries the upstream lines it replaces | **CC BY-NC-SA 4.0**, as the DUSt3R file it modifies. Excluded from this repository's Apache 2.0 license |
 | `scripts/baselines/rasterizers/*/*.patch` | Our edits to Inria-derived Gaussian rasterizers (a configurable low-pass term; added `#include`s) | **Gaussian-Splatting License** (Inria/MPII), non-commercial, as the code they modify |
 | `cam_utils.py` in `baselines/{anysplat,lyra,pf3plat,sharp}/` and in the Flash3D patch | se(3) exponential map for test-time pose optimization, written for this repository from the closed-form formulas | Apache 2.0 |
 
