@@ -3,6 +3,10 @@
 Code and data for **Aligning Misaligned Benchmarks for Single View Novel View Synthesis**
 (WACV 2027).
 
+[Project page](https://ubc-vision.github.io/aligned-sv-nvs-bench/) ·
+[Paper (arXiv)](https://arxiv.org/abs/2610.38349) ·
+[Data downloads](https://www.cs.ubc.ca/research/kmyi_data/files/2025/aligned-sv-nvs-bench/)
+
 This repository provides, for five single-view novel view synthesis benchmarks
 (RealEstate10K, the ViewCrafter splits of RealEstate10K and Tanks and Temples, DL3DV and DTU;
 67 scenes in total):
